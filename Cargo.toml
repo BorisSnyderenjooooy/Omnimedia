@@ -1,6 +1,6 @@
 [package]
 name = "omnimedia"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 description = "OmniMedia v2.0 Android — Ultra-lightweight shared Rust core + LibVLC + On-Device Mihon APK Runtime"
 

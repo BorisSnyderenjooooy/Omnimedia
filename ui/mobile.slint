@@ -474,10 +474,11 @@ export component MobileWindow inherits Window {
                         spacing: 6px;
                         mv-in := LineEdit {
                             text <=> root.video-search-query;
-                            placeholder-text: "Search movies, series, anime...";
+                            placeholder-text: "Search movies, shows (blank = Popular)...";
                             accepted => { root.search-video-addons(self.text); }
                         }
                         Button { text: "Go"; primary: true; clicked => { root.search-video-addons(mv-in.text); } }
+                        Button { text: "Pop"; clicked => { root.video-search-query = ""; root.search-video-addons(""); } }
                     }
                     ListView {
                         vertical-stretch: 1;
@@ -634,7 +635,7 @@ export component MobileWindow inherits Window {
                     HorizontalBox {
                         padding: 0px;
                         spacing: 6px;
-                        ad-in := LineEdit { text <=> root.video-addon-url-input; placeholder-text: "Stremio manifest.json URL..."; }
+                        ad-in := LineEdit { text <=> root.video-addon-url-input; placeholder-text: "Stremio manifest.json URL..."; accepted => { root.add-video-addon(self.text); } }
                         Button { text: "Install"; primary: true; clicked => { root.add-video-addon(ad-in.text); } }
                     }
                     ListView {
@@ -868,7 +869,7 @@ export component MobileWindow inherits Window {
                     HorizontalBox {
                         padding: 0px;
                         spacing: 5px;
-                        rp-in := LineEdit { text <=> root.repo-url-input; placeholder-text: "Paste index.pb or repo.json URL..."; }
+                        rp-in := LineEdit { text <=> root.repo-url-input; placeholder-text: "Paste index.pb or repo.json URL..."; accepted => { root.fetch-repo(self.text); } }
                         Button { text: "Fetch"; primary: true; clicked => { root.fetch-repo(rp-in.text); } }
                     }
                     HorizontalBox {
@@ -906,6 +907,7 @@ export component MobileWindow inherits Window {
                         text <=> root.repo-filter;
                         placeholder-text: "Filter extensions (e.g. mangadex, bato, en, de)...";
                         edited(val) => { root.filter-repo(val); }
+                        accepted => { root.filter-repo(self.text); }
                     }
                     ListView {
                         vertical-stretch: 1;
@@ -1841,7 +1843,7 @@ export component MobileWindow inherits Window {
                             padding: 12px;
                             spacing: 8px;
                             Text { text: "Optional Proxy Layer (Default: OFF)"; color: root.text-primary; font-size: 14px; font-weight: 700; }
-                            mpx-in := LineEdit { text <=> root.proxy-url; placeholder-text: "http://host:port or socks5h://host:port"; }
+                            mpx-in := LineEdit { text <=> root.proxy-url; placeholder-text: "http://host:port or socks5h://host:port"; accepted => { root.save-proxy-settings(root.proxy-enabled, self.text); } }
                             HorizontalBox {
                                 padding: 0px;
                                 spacing: 8px;

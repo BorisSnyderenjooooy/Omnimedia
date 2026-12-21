@@ -23,8 +23,8 @@ android {
         applicationId = "com.omnimedia.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 14
-        versionName = "2.0.0"
+        versionCode = 15
+        versionName = "2.0.1"
 
         // Universal APK supporting both modern 64-bit (arm64-v8a) and 32-bit (armeabi-v7a) Android devices
         ndk {

@@ -22,6 +22,7 @@ pub enum SafEvent {
     AudioStarted { uri: String, title: String },
     AudioAdded { playlist: String, items_json: String },
     MediaCommand { cmd: String },
+    ImeSubmit,
 }
 
 static ANDROID_CTX: OnceLock<AndroidCtx> = OnceLock::new();
@@ -125,6 +126,7 @@ pub extern "system" fn Java_com_omnimedia_app_OmniMediaActivity_nativeOnSafEvent
         "audio_started" => Some(SafEvent::AudioStarted { uri: kind, title: a1 }),
         "audio_added" => Some(SafEvent::AudioAdded { playlist: kind, items_json: a1 }),
         "media_cmd" => Some(SafEvent::MediaCommand { cmd: kind }),
+        "ime_submit" => Some(SafEvent::ImeSubmit),
         _ => None,
     };
     if let (Some(item), Some(lock)) = (parsed, PENDING_SAF_EVENTS.get()) {
@@ -578,6 +580,40 @@ pub fn audio_play_meta(url_or_path: &str, title: &str, artist: &str, artwork_url
             "audioPlayMeta",
             "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
             &[JValue::Object(&ju), JValue::Object(&jt), JValue::Object(&ja), JValue::Object(&jw)],
+        );
+    }
+}
+
+
+pub fn hide_soft_keyboard() {
+    let Some(ctx) = ANDROID_CTX.get() else { return; };
+    let Ok(mut env) = ctx.vm.attach_current_thread() else { return; };
+    let activity = ManuallyDrop::new(unsafe { JObject::from_raw(ctx.activity_raw as jni::sys::jobject) });
+    let _ = env.call_method(&*activity, "hideSoftKeyboard", "()V", &[]);
+}
+
+pub fn audio_play_meta_full(url_or_path: &str, title: &str, artist: &str, album: &str, artwork_url: &str) {
+    let Some(ctx) = ANDROID_CTX.get() else { return; };
+    let Ok(mut env) = ctx.vm.attach_current_thread() else { return; };
+    let activity = ManuallyDrop::new(unsafe { JObject::from_raw(ctx.activity_raw as jni::sys::jobject) });
+    if let (Ok(ju), Ok(jt), Ok(ja), Ok(jalb), Ok(jw)) = (
+        env.new_string(url_or_path),
+        env.new_string(title),
+        env.new_string(artist),
+        env.new_string(album),
+        env.new_string(artwork_url),
+    ) {
+        let _ = env.call_method(
+            &*activity,
+            "audioPlayMetaFull",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+            &[
+                JValue::Object(&ju),
+                JValue::Object(&jt),
+                JValue::Object(&ja),
+                JValue::Object(&jalb),
+                JValue::Object(&jw),
+            ],
         );
     }
 }

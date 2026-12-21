@@ -631,6 +631,16 @@ fn run_mobile_app() -> anyhow::Result<()> {
     let music_play_gen = Arc::new(AtomicU64::new(0));
     let music_cover_cache: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
     let music_cover_gen = Arc::new(AtomicU64::new(0));
+    let video_cover_gen = Arc::new(AtomicU64::new(0));
+    let manga_cover_gen = Arc::new(AtomicU64::new(0));
+    let list_cover_gen = Arc::new(AtomicU64::new(0));
+    let last_submit_ms = Arc::new(AtomicU64::new(0));
+    fn now_epoch_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
     let search_cache: Arc<Mutex<Vec<MediaItem>>> = Arc::new(Mutex::new(Vec::new()));
     let library_cache: Arc<Mutex<Vec<MediaItem>>> = Arc::new(Mutex::new(Vec::new()));
     let media_cover_cache: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -694,6 +704,7 @@ fn run_mobile_app() -> anyhow::Result<()> {
         let ui_w = ui.as_weak();
         let db_poll = db.clone();
         let aqa = audio_queue_active.clone();
+        let lsub_poll = last_submit_ms.clone();
         std::thread::spawn(move || {
             let mut was_eof = false;
             loop {
@@ -715,6 +726,7 @@ fn run_mobile_app() -> anyhow::Result<()> {
 
                 let ui_c = ui_w.clone();
                 let db_c = db_poll.clone();
+                let lsub_c = lsub_poll.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_c.upgrade() {
                         ui.set_audio_is_playing(playing);
@@ -810,6 +822,71 @@ fn run_mobile_app() -> anyhow::Result<()> {
                                     if cmd == "next" { ui.invoke_music_next_track(); }
                                     else if cmd == "prev" { ui.invoke_music_prev_track(); }
                                 }
+                                SafEvent::ImeSubmit => {
+                                    let now = now_epoch_ms();
+                                    let prev = lsub_c.load(Ordering::SeqCst);
+                                    if now.saturating_sub(prev) >= 700 {
+                                        lsub_c.store(now, Ordering::SeqCst);
+                                        match ui.get_active_tab() {
+                                            0 => {
+                                                match ui.get_movies_subtab() {
+                                                    0 => {
+                                                        let q = ui.get_video_search_query();
+                                                        ui.invoke_search_video_addons(q);
+                                                    }
+                                                    3 => {
+                                                        let u = ui.get_video_addon_url_input();
+                                                        if !u.trim().is_empty() { ui.invoke_add_video_addon(u); }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            1 => {
+                                                if !ui.get_reader_open() {
+                                                    match ui.get_manga_subtab() {
+                                                        0 => {
+                                                            let q = ui.get_manga_search_query();
+                                                            let s = ui.get_selected_manga_source();
+                                                            ui.invoke_search_manga(q, s);
+                                                        }
+                                                        4 => {
+                                                            let u = ui.get_repo_url_input();
+                                                            if !u.trim().is_empty() { ui.invoke_fetch_repo(u); }
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                            }
+                                            2 => {
+                                                let q = ui.get_music_search_query();
+                                                match ui.get_music_subtab() {
+                                                    0 => { if !q.trim().is_empty() { ui.invoke_spotify_search(q); } }
+                                                    1 => { if !q.trim().is_empty() { ui.invoke_apple_search(q); } }
+                                                    _ => { ui.invoke_filter_local_music(q); }
+                                                }
+                                            }
+                                            3 => {
+                                                let u = ui.get_direct_stream_url();
+                                                if !u.trim().is_empty() { ui.invoke_play_direct_url(u); }
+                                            }
+                                            4 => {
+                                                match ui.get_search_subtab() {
+                                                    0 => {
+                                                        let q = ui.get_search_query();
+                                                        let c = ui.get_search_category();
+                                                        if !q.trim().is_empty() { ui.invoke_trigger_search(q, c); }
+                                                    }
+                                                    1 => {
+                                                        let n = ui.get_new_list_name();
+                                                        if !n.trim().is_empty() { ui.invoke_create_list(n); }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
                                 SafEvent::AudioAdded { playlist, items_json } => {
                                     let mut added_cnt = 0usize;
                                     if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&items_json) {
@@ -847,69 +924,140 @@ fn run_mobile_app() -> anyhow::Result<()> {
         let db_c = db.clone();
         let rt_c = rt.clone();
         let vc = video_results.clone();
+        let vgen = video_cover_gen.clone();
+        let lsub = last_submit_ms.clone();
         ui.on_search_video_addons(move |q| {
+            lsub.store(now_epoch_ms(), Ordering::SeqCst);
             let qs = q.trim().to_string();
-            if qs.is_empty() { return; }
+            if !qs.is_empty() {
+                android_bridge::hide_soft_keyboard();
+            }
+            let my_gen = vgen.fetch_add(1, Ordering::SeqCst) + 1;
+            let vgen_c = vgen.clone();
             let ui_w = ui_w.clone();
             let ext = ext.clone();
             let db_bg = db_c.clone();
             let vc = vc.clone();
             let rt_img = rt_c.clone();
-            if let Some(ui) = ui_w.upgrade() { ui.set_status_message(SharedString::from("Searching Stremio addons...")); }
+
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_status_message(SharedString::from(if qs.is_empty() {
+                    "Loading popular movies & shows..."
+                } else {
+                    "Searching movies & shows..."
+                }));
+            }
+
             rt_c.spawn(async move {
                 let res = ext.search_video_addons(&qs).await;
+                if vgen_c.load(Ordering::SeqCst) != my_gen { return; }
                 let _ = slint::invoke_from_event_loop(move || {
+                    if vgen_c.load(Ordering::SeqCst) != my_gen { return; }
                     if let Some(ui) = ui_w.upgrade() {
                         match res {
                             Ok(items) => {
                                 let g = db_bg.lock().unwrap();
-                                let posters: Vec<(String, String)> = items.iter().filter_map(|v| v.poster_url.clone().map(|u| (v.id.clone(), u))).collect();
-                                let out: Vec<UiSourceEntry> = items.iter().map(|v| {
-                                    let badge = if v.media_type == "series" { g.get_series_watch_badge(&v.id, 0) }
-                                        else if g.is_key_watched(&v.id) { "Watched".into() }
-                                        else { String::new() };
-                                    UiSourceEntry {
-                                        id: v.id.clone().into(),
-                                        title: v.title.clone().into(),
-                                        author: v.media_type.clone().into(),
-                                        description: v.description.clone().into(),
-                                        source: v.addon_name.clone().into(),
-                                        cover: Image::default(),
-                                        has_cover: false,
-                                        status_badge: badge.into(),
+                                let mut unique_urls: Vec<String> = Vec::new();
+                                let mut url_to_ids: HashMap<String, Vec<String>> = HashMap::new();
+                                for v in &items {
+                                    if let Some(u) = v.poster_url.as_ref().filter(|u| u.starts_with("http")) {
+                                        let entry = url_to_ids.entry(u.clone()).or_insert_with(|| {
+                                            unique_urls.push(u.clone());
+                                            Vec::new()
+                                        });
+                                        entry.push(v.id.clone());
                                     }
-                                }).collect();
+                                }
+                                let out: Vec<UiSourceEntry> = items
+                                    .iter()
+                                    .map(|v| {
+                                        let badge = if v.media_type == "series" {
+                                            g.get_series_watch_badge(&v.id, 0)
+                                        } else if g.is_key_watched(&v.id) {
+                                            "Watched".into()
+                                        } else {
+                                            String::new()
+                                        };
+                                        UiSourceEntry {
+                                            id: v.id.clone().into(),
+                                            title: v.title.clone().into(),
+                                            author: v.media_type.clone().into(),
+                                            description: v.description.clone().into(),
+                                            source: v.addon_name.clone().into(),
+                                            cover: Image::default(),
+                                            has_cover: false,
+                                            status_badge: badge.into(),
+                                        }
+                                    })
+                                    .collect();
+                                drop(g);
                                 let cnt = out.len();
                                 *vc.lock().unwrap() = items;
                                 ui.set_video_search_results(ModelRc::new(VecModel::from(out)));
-                                ui.set_status_message(SharedString::from(format!("Found {} video results", cnt)));
-                                for (vid_id, purl) in posters.into_iter().take(20) {
-                                    let ext_i = ext.clone();
-                                    let ui_i = ui_w.clone();
-                                    rt_img.spawn(async move {
-                                        if let Some(bytes) = ext_i.fetch_image_bytes_cached(&purl).await {
-                                            let _ = slint::invoke_from_event_loop(move || {
-                                                if let Some(ui) = ui_i.upgrade() {
-                                                    if let Some(img) = bytes_to_slint_image(&bytes, 140, 200) {
-                                                        let m = ui.get_video_search_results();
-                                                        for r in 0..m.row_count() {
-                                                            if let Some(mut it) = m.row_data(r) {
-                                                                if it.id.as_str() == vid_id {
-                                                                    it.cover = img;
-                                                                    it.has_cover = true;
-                                                                    m.set_row_data(r, it);
-                                                                    break;
+                                ui.set_status_message(SharedString::from(if qs.is_empty() {
+                                    format!("Loaded {} popular movies & shows", cnt)
+                                } else {
+                                    format!("Found {} video results", cnt)
+                                }));
+
+                                // Ordered 8-worker pool: loads ALL movie/show posters (zero .take(20) cap!) off UI thread!
+                                if !unique_urls.is_empty() {
+                                    let queue: Arc<Vec<(String, Vec<String>)>> = Arc::new(
+                                        unique_urls
+                                            .into_iter()
+                                            .filter_map(|u| url_to_ids.remove(&u).map(|ids| (u, ids)))
+                                            .collect(),
+                                    );
+                                    let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                                    for _ in 0..8 {
+                                        let q_c = queue.clone();
+                                        let cur_c = cursor.clone();
+                                        let ext_i = ext.clone();
+                                        let ui_i = ui_w.clone();
+                                        let vg = vgen_c.clone();
+                                        rt_img.spawn(async move {
+                                            loop {
+                                                if vg.load(Ordering::SeqCst) != my_gen { break; }
+                                                let idx = cur_c.fetch_add(1, Ordering::SeqCst);
+                                                if idx >= q_c.len() { break; }
+                                                let (purl, vids) = &q_c[idx];
+                                                let Some(bytes) = ext_i.fetch_image_bytes_cached(purl).await else { continue; };
+                                                if vg.load(Ordering::SeqCst) != my_gen { break; }
+                                                let dec = tokio::task::spawn_blocking(move || -> Option<(u32, u32, Vec<u8>)> {
+                                                    let img = image::load_from_memory(&bytes).ok()?;
+                                                    let rgba = img.resize(160, 240, FilterType::Triangle).to_rgba8();
+                                                    let (w, h) = rgba.dimensions();
+                                                    Some((w, h, rgba.into_raw()))
+                                                }).await.ok().flatten();
+                                                if let Some((w, h, raw)) = dec {
+                                                    let id_set: HashSet<String> = vids.iter().cloned().collect();
+                                                    let ui_u = ui_i.clone();
+                                                    let vg_u = vg.clone();
+                                                    let _ = slint::invoke_from_event_loop(move || {
+                                                        if vg_u.load(Ordering::SeqCst) != my_gen { return; }
+                                                        if let Some(ui) = ui_u.upgrade() {
+                                                            let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+                                                            buf.make_mut_bytes().copy_from_slice(&raw);
+                                                            let img = Image::from_rgba8(buf);
+                                                            let m = ui.get_video_search_results();
+                                                            for r in 0..m.row_count() {
+                                                                if let Some(mut it) = m.row_data(r) {
+                                                                    if id_set.contains(it.id.as_str()) {
+                                                                        it.cover = img.clone();
+                                                                        it.has_cover = true;
+                                                                        m.set_row_data(r, it);
+                                                                    }
                                                                 }
                                                             }
                                                         }
-                                                    }
+                                                    });
                                                 }
-                                            });
-                                        }
-                                    });
+                                            }
+                                        });
+                                    }
                                 }
                             }
-                            Err(e) => ui.set_status_message(SharedString::from(format!("Search error: {}", e))),
+                            Err(e) => ui.set_status_message(SharedString::from(format!("Video search error: {}", e))),
                         }
                     }
                 });
@@ -1206,8 +1354,16 @@ fn run_mobile_app() -> anyhow::Result<()> {
         let rt_c = rt.clone();
         let mrc = manga_results.clone();
         let lsc = loaded_sources.clone();
+        let mgen = manga_cover_gen.clone();
+        let lsub = last_submit_ms.clone();
         ui.on_search_manga(move |q, source_name| {
+            lsub.store(now_epoch_ms(), Ordering::SeqCst);
             let qs = q.trim().to_string();
+            if !qs.is_empty() {
+                android_bridge::hide_soft_keyboard();
+            }
+            let my_gen = mgen.fetch_add(1, Ordering::SeqCst) + 1;
+            let mgen_c = mgen.clone();
             let sname = strip_pin_prefix(source_name.as_str()).to_string();
             let apk_src = lsc.lock().unwrap().iter().find(|s| s.name == sname).cloned();
             let ui_w = ui_w.clone();
@@ -1274,7 +1430,9 @@ fn run_mobile_app() -> anyhow::Result<()> {
                     ext.mangadex_search(&qs, lang).await
                 };
 
+                if mgen_c.load(Ordering::SeqCst) != my_gen { return; }
                 let _ = slint::invoke_from_event_loop(move || {
+                    if mgen_c.load(Ordering::SeqCst) != my_gen { return; }
                     if let Some(ui) = ui_w.upgrade() {
                         match res {
                             Ok(items) => {
@@ -1293,48 +1451,77 @@ fn run_mobile_app() -> anyhow::Result<()> {
                                 *mrc.lock().unwrap() = items;
                                 ui.set_manga_results(ModelRc::new(VecModel::from(out)));
                                 ui.set_status_message(SharedString::from(format!("Found {} manga in {}", cnt, sname)));
-                                for (mid, curl) in covers.into_iter().take(20) {
-                                    let ext_i = ext.clone();
-                                    let ui_i = ui_w.clone();
-                                    let hdrs = cover_headers.clone();
-                                    let mid_s = mid.clone();
-                                    rt_img.spawn(async move {
-                                        let bytes_opt = if let Some((skey, _)) = mid_s.split_once("||") {
-                                            if let Some(hit) = ext_i.read_page_cache_key(&curl) {
-                                                Some(hit)
-                                            } else {
-                                                let sk = skey.to_string();
-                                                let cu = curl.clone();
-                                                let fetched = tokio::task::spawn_blocking(move || android_bridge::mihon_fetch_cover_image(&sk, &cu))
-                                                    .await.ok().flatten();
-                                                if let Some(ref b) = fetched {
-                                                    ext_i.write_page_cache_key(&curl, b);
-                                                }
-                                                fetched
-                                            }
-                                        } else {
-                                            ext_i.fetch_image_bytes_with_headers(&curl, &hdrs).await
-                                        };
-                                        if let Some(bytes) = bytes_opt {
-                                            let _ = slint::invoke_from_event_loop(move || {
-                                                if let Some(ui) = ui_i.upgrade() {
-                                                    if let Some(img) = bytes_to_slint_image(&bytes, 140, 200) {
-                                                        let m = ui.get_manga_results();
-                                                        for r in 0..m.row_count() {
-                                                            if let Some(mut it) = m.row_data(r) {
-                                                                if it.id.as_str() == mid {
-                                                                    it.cover = img;
-                                                                    it.has_cover = true;
-                                                                    m.set_row_data(r, it);
-                                                                    break;
+                                // Ordered 8-worker pool: loads EVERY manga cover (no 20-item limit!) + off-thread RGBA decode!
+                                if !covers.is_empty() {
+                                    let queue: Arc<Vec<(String, String)>> = Arc::new(covers);
+                                    let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                                    let hdrs_arc = Arc::new(cover_headers);
+                                    for _ in 0..8 {
+                                        let q_c = queue.clone();
+                                        let cur_c = cursor.clone();
+                                        let ext_i = ext.clone();
+                                        let ui_i = ui_w.clone();
+                                        let hdrs = hdrs_arc.clone();
+                                        let mg = mgen_c.clone();
+                                        rt_img.spawn(async move {
+                                            loop {
+                                                if mg.load(Ordering::SeqCst) != my_gen { break; }
+                                                let idx = cur_c.fetch_add(1, Ordering::SeqCst);
+                                                if idx >= q_c.len() { break; }
+                                                let (mid_s, curl) = &q_c[idx];
+                                                let bytes_opt = if let Some((skey, _)) = mid_s.split_once("||") {
+                                                    if let Some(hit) = ext_i.read_page_cache_key(curl) {
+                                                        Some(hit)
+                                                    } else {
+                                                        let sk = skey.to_string();
+                                                        let cu = curl.clone();
+                                                        let fetched = tokio::task::spawn_blocking(move || android_bridge::mihon_fetch_cover_image(&sk, &cu))
+                                                            .await
+                                                            .ok()
+                                                            .flatten();
+                                                        if let Some(ref b) = fetched {
+                                                            ext_i.write_page_cache_key(curl, b);
+                                                        }
+                                                        fetched
+                                                    }
+                                                } else {
+                                                    ext_i.fetch_image_bytes_with_headers(curl, &hdrs).await
+                                                };
+                                                let Some(bytes) = bytes_opt else { continue; };
+                                                if mg.load(Ordering::SeqCst) != my_gen { break; }
+                                                let dec = tokio::task::spawn_blocking(move || -> Option<(u32, u32, Vec<u8>)> {
+                                                    let img = image::load_from_memory(&bytes).ok()?;
+                                                    let rgba = img.resize(160, 240, FilterType::Triangle).to_rgba8();
+                                                    let (w, h) = rgba.dimensions();
+                                                    Some((w, h, rgba.into_raw()))
+                                                }).await.ok().flatten();
+                                                if let Some((w, h, raw)) = dec {
+                                                    let target_mid = mid_s.clone();
+                                                    let ui_u = ui_i.clone();
+                                                    let mg_u = mg.clone();
+                                                    let _ = slint::invoke_from_event_loop(move || {
+                                                        if mg_u.load(Ordering::SeqCst) != my_gen { return; }
+                                                        if let Some(ui) = ui_u.upgrade() {
+                                                            let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+                                                            buf.make_mut_bytes().copy_from_slice(&raw);
+                                                            let img = Image::from_rgba8(buf);
+                                                            let m = ui.get_manga_results();
+                                                            for r in 0..m.row_count() {
+                                                                if let Some(mut it) = m.row_data(r) {
+                                                                    if it.id.as_str() == target_mid {
+                                                                        it.cover = img;
+                                                                        it.has_cover = true;
+                                                                        m.set_row_data(r, it);
+                                                                        break;
+                                                                    }
                                                                 }
                                                             }
                                                         }
-                                                    }
+                                                    });
                                                 }
-                                            });
-                                        }
-                                    });
+                                            }
+                                        });
+                                    }
                                 }
                             }
                             Err(e) => ui.set_status_message(SharedString::from(format!("Source error: {}", e))),
@@ -2578,7 +2765,10 @@ fn run_mobile_app() -> anyhow::Result<()> {
         let ext_cov = ext_mgr.clone();
         let mgen = music_cover_gen.clone();
         let rt_cov = rt.clone();
+        let lsub = last_submit_ms.clone();
         ui.on_spotify_search(move |q| {
+            lsub.store(now_epoch_ms(), Ordering::SeqCst);
+            android_bridge::hide_soft_keyboard();
             let (mut tok, rtok, cid) = {
                 let g = db_c.lock().unwrap();
                 (g.get_setting("spotify_access_token").unwrap_or_default(), g.get_setting("spotify_refresh_token").unwrap_or_default(), g.get_setting("spotify_client_id").unwrap_or_default())
@@ -2685,7 +2875,10 @@ fn run_mobile_app() -> anyhow::Result<()> {
         let ext_cov = ext_mgr.clone();
         let mgen = music_cover_gen.clone();
         let rt_cov = rt.clone();
+        let lsub = last_submit_ms.clone();
         ui.on_apple_search(move |q| {
+            lsub.store(now_epoch_ms(), Ordering::SeqCst);
+            android_bridge::hide_soft_keyboard();
             let (dev, usr, sf) = { let g = db_c.lock().unwrap(); (g.get_setting("apple_dev_token").unwrap_or_default(), g.get_setting("apple_user_token").unwrap_or_default(), g.get_setting("apple_storefront").unwrap_or_else(|| "de".into())) };
             let qs = q.to_string();
             let ui_w = ui_w.clone();
@@ -3102,7 +3295,7 @@ fn run_mobile_app() -> anyhow::Result<()> {
             }
 
             if prov.as_str() == "Local" || prov.as_str() == "Downloaded" {
-                android_bridge::audio_play_meta(&tr.uri_or_path, &tr.title, &tr.artist, &art_url);
+                android_bridge::audio_play_meta_full(&tr.uri_or_path, &tr.title, &tr.artist, &tr.album, &art_url);
                 return;
             }
 
@@ -3127,7 +3320,7 @@ fn run_mobile_app() -> anyhow::Result<()> {
 
             // 1. Offline Saved Hit (0ms!)
             if let Some(dl) = MusicManager::find_downloaded_track(&android_bridge::downloads_dir(), &tr.artist, &tr.title) {
-                android_bridge::audio_play_meta(&dl.to_string_lossy(), &tr.title, &tr.artist, &art_url);
+                android_bridge::audio_play_meta_full(&dl.to_string_lossy(), &tr.title, &tr.artist, &tr.album, &art_url);
                 if let Some(ui) = ui_w.upgrade() {
                     ui.set_current_audio_badge(SharedString::from("OFFLINE"));
                     ui.set_status_message(SharedString::from(format!("Playing saved song (0ms offline): {}", tr.title)));
@@ -3137,7 +3330,7 @@ fn run_mobile_app() -> anyhow::Result<()> {
 
             // 2. Local Audio Cache Hit (0ms replay & instant Save!)
             if let Some(cached) = mm.find_cached_web_audio(&tr.artist, &tr.title) {
-                android_bridge::audio_play_meta(&cached.to_string_lossy(), &tr.title, &tr.artist, &art_url);
+                android_bridge::audio_play_meta_full(&cached.to_string_lossy(), &tr.title, &tr.artist, &tr.album, &art_url);
                 if let Some(ui) = ui_w.upgrade() {
                     ui.set_current_audio_badge(SharedString::from("CACHED"));
                     ui.set_status_message(SharedString::from(format!("Playing from audio cache (0ms): {}", tr.title)));
@@ -3155,6 +3348,7 @@ fn run_mobile_app() -> anyhow::Result<()> {
             let rt_cache = rt_c.clone();
             let artist = tr.artist.clone();
             let song_title = tr.title.clone();
+            let song_album = tr.album.clone();
             let art_c = art_url.clone();
             let prev_fallback = tr.preview_url.clone();
 
@@ -3199,7 +3393,7 @@ fn run_mobile_app() -> anyhow::Result<()> {
                         .unwrap_or_else(|| ("STREAM".into(), payload.to_string()));
 
                     // Immediately start MediaSessionService playback (shows Spotify-style dropdown bar!)
-                    android_bridge::audio_play_meta(&stream_url, &song_title, &artist, &art_c);
+                    android_bridge::audio_play_meta_full(&stream_url, &song_title, &artist, &song_album, &art_c);
 
                     let ui_b = ui_bg.clone();
                     let badge_c = badge.clone();
@@ -3223,7 +3417,7 @@ fn run_mobile_app() -> anyhow::Result<()> {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = ui_bg.upgrade() {
                             if let Some(purl) = prev_fallback {
-                                android_bridge::audio_play_meta(&purl, &song_title, &artist, &art_c);
+                                android_bridge::audio_play_meta_full(&purl, &song_title, &artist, &song_album, &art_c);
                                 ui.set_current_audio_badge(SharedString::from("PREVIEW"));
                                 ui.set_status_message(SharedString::from(format!("Playing preview ({})", res)));
                             } else {
@@ -3269,9 +3463,12 @@ fn run_mobile_app() -> anyhow::Result<()> {
         let sc = search_cache.clone();
         let mcov = media_cover_cache.clone();
         let sgen = search_gen.clone();
+        let lsub = last_submit_ms.clone();
         ui.on_trigger_search(move |q, cat| {
+            lsub.store(now_epoch_ms(), Ordering::SeqCst);
             let qs = q.trim().to_string();
             if qs.is_empty() { return; }
+            android_bridge::hide_soft_keyboard();
             let cs = cat.to_string();
             let my_gen = sgen.fetch_add(1, Ordering::SeqCst) + 1;
             let sgen_c = sgen.clone();
@@ -3376,42 +3573,69 @@ fn run_mobile_app() -> anyhow::Result<()> {
                         }
                     });
 
-                    // Kick off cover downloads for newly discovered items immediately!
-                    for (item_id, curl) in covers.into_iter().take(24) {
-                        if !cstart_p.lock().unwrap().insert(item_id.clone()) { continue; }
-                        if mcov_p.lock().unwrap().contains_key(&item_id) { continue; }
-                        let ext_i = ext_p.clone();
-                        let ui_i = ui_p.clone();
-                        let mcov_i = mcov_p.clone();
-                        let sg_i = sg_p.clone();
-                        rt_img.spawn(async move {
-                            if sg_i.load(Ordering::SeqCst) != my_gen { return; }
-                            if let Some(bytes) = ext_i.fetch_image_bytes_cached(&curl).await {
-                                if sg_i.load(Ordering::SeqCst) != my_gen { return; }
-                                mcov_i.lock().unwrap().insert(item_id.clone(), bytes.clone());
-                                let _ = slint::invoke_from_event_loop(move || {
-                                    if sg_i.load(Ordering::SeqCst) != my_gen { return; }
-                                    if let Some(ui) = ui_i.upgrade() {
-                                        if let Some(img) = bytes_to_slint_image(&bytes, 180, 260) {
-                                            let m = ui.get_search_results();
-                                            for r in 0..m.row_count() {
-                                                if let Some(mut it) = m.row_data(r) {
-                                                    if it.id.as_str() == item_id {
-                                                        it.cover = img.clone();
-                                                        it.has_cover = true;
-                                                        m.set_row_data(r, it.clone());
-                                                        if ui.get_has_selected_item() && ui.get_selected_item().id.as_str() == item_id {
-                                                            ui.set_selected_item(it);
+                    // Kick off cover downloads for ALL discovered items (no .take(24) cap!) off UI thread!
+                    let pending_covs: Vec<(String, String)> = covers
+                        .into_iter()
+                        .filter(|(item_id, _)| {
+                            !mcov_p.lock().unwrap().contains_key(item_id)
+                                && cstart_p.lock().unwrap().insert(item_id.clone())
+                        })
+                        .collect();
+                    if !pending_covs.is_empty() {
+                        let q_arc = Arc::new(pending_covs);
+                        let cur = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                        for _ in 0..6 {
+                            let q_c = q_arc.clone();
+                            let cur_c = cur.clone();
+                            let ext_i = ext_p.clone();
+                            let ui_i = ui_p.clone();
+                            let mcov_i = mcov_p.clone();
+                            let sg_i = sg_p.clone();
+                            rt_img.spawn(async move {
+                                loop {
+                                    if sg_i.load(Ordering::SeqCst) != my_gen { break; }
+                                    let idx = cur_c.fetch_add(1, Ordering::SeqCst);
+                                    if idx >= q_c.len() { break; }
+                                    let (item_id, curl) = &q_c[idx];
+                                    let Some(bytes) = ext_i.fetch_image_bytes_cached(curl).await else { continue; };
+                                    if sg_i.load(Ordering::SeqCst) != my_gen { break; }
+                                    mcov_i.lock().unwrap().insert(item_id.clone(), bytes.clone());
+                                    let dec = tokio::task::spawn_blocking(move || -> Option<(u32, u32, Vec<u8>)> {
+                                        let img = image::load_from_memory(&bytes).ok()?;
+                                        let rgba = img.resize(180, 260, FilterType::Triangle).to_rgba8();
+                                        let (w, h) = rgba.dimensions();
+                                        Some((w, h, rgba.into_raw()))
+                                    }).await.ok().flatten();
+                                    if let Some((w, h, raw)) = dec {
+                                        let target_id = item_id.clone();
+                                        let ui_u = ui_i.clone();
+                                        let sg_u = sg_i.clone();
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            if sg_u.load(Ordering::SeqCst) != my_gen { return; }
+                                            if let Some(ui) = ui_u.upgrade() {
+                                                let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+                                                buf.make_mut_bytes().copy_from_slice(&raw);
+                                                let img = Image::from_rgba8(buf);
+                                                let m = ui.get_search_results();
+                                                for r in 0..m.row_count() {
+                                                    if let Some(mut it) = m.row_data(r) {
+                                                        if it.id.as_str() == target_id {
+                                                            it.cover = img.clone();
+                                                            it.has_cover = true;
+                                                            m.set_row_data(r, it.clone());
+                                                            if ui.get_has_selected_item() && ui.get_selected_item().id.as_str() == target_id {
+                                                                ui.set_selected_item(it);
+                                                            }
+                                                            break;
                                                         }
-                                                        break;
                                                     }
                                                 }
                                             }
-                                        }
+                                        });
                                     }
-                                });
-                            }
-                        });
+                                }
+                            });
+                        }
                     }
                 });
             }
@@ -3633,7 +3857,10 @@ fn run_mobile_app() -> anyhow::Result<()> {
         let rt_c = rt.clone();
         let lc = library_cache.clone();
         let mcov = media_cover_cache.clone();
+        let lgen = list_cover_gen.clone();
         ui.on_select_library_list(move |list| {
+            let my_lgen = lgen.fetch_add(1, Ordering::SeqCst) + 1;
+            let lgen_c = lgen.clone();
             let list_s = list.to_string();
             let (items, out, covers) = {
                 let g = db_c.lock().unwrap();
@@ -3668,36 +3895,66 @@ fn run_mobile_app() -> anyhow::Result<()> {
                     }
                 }
             }
-            for (item_id, curl) in covers.into_iter().take(30) {
-                if mcov.lock().unwrap().contains_key(&item_id) { continue; }
-                let ext_i = ext.clone();
-                let ui_i = ui_w.clone();
-                let mcov_i = mcov.clone();
-                rt_c.spawn(async move {
-                    if let Some(bytes) = ext_i.fetch_image_bytes_cached(&curl).await {
-                        mcov_i.lock().unwrap().insert(item_id.clone(), bytes.clone());
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(ui) = ui_i.upgrade() {
-                                if let Some(img) = bytes_to_slint_image(&bytes, 180, 260) {
-                                    let m = ui.get_library_items();
-                                    for r in 0..m.row_count() {
-                                        if let Some(mut it) = m.row_data(r) {
-                                            if it.id.as_str() == item_id {
-                                                it.cover = img.clone();
-                                                it.has_cover = true;
-                                                m.set_row_data(r, it.clone());
-                                                if ui.get_has_selected_item() && ui.get_selected_item().id.as_str() == item_id {
-                                                    ui.set_selected_item(it);
+            // Ordered 6-worker pool: loads ALL saved list covers (no .take(30) limit!) off UI thread!
+            let pending_lib_covs: Vec<(String, String)> = covers
+                .into_iter()
+                .filter(|(item_id, _)| !mcov.lock().unwrap().contains_key(item_id))
+                .collect();
+            if !pending_lib_covs.is_empty() {
+                let q_arc = Arc::new(pending_lib_covs);
+                let cur = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                for _ in 0..6 {
+                    let q_c = q_arc.clone();
+                    let cur_c = cur.clone();
+                    let ext_i = ext.clone();
+                    let ui_i = ui_w.clone();
+                    let mcov_i = mcov.clone();
+                    let lg = lgen_c.clone();
+                    rt_c.spawn(async move {
+                        loop {
+                            if lg.load(Ordering::SeqCst) != my_lgen { break; }
+                            let idx = cur_c.fetch_add(1, Ordering::SeqCst);
+                            if idx >= q_c.len() { break; }
+                            let (item_id, curl) = &q_c[idx];
+                            let Some(bytes) = ext_i.fetch_image_bytes_cached(curl).await else { continue; };
+                            if lg.load(Ordering::SeqCst) != my_lgen { break; }
+                            mcov_i.lock().unwrap().insert(item_id.clone(), bytes.clone());
+                            let dec = tokio::task::spawn_blocking(move || -> Option<(u32, u32, Vec<u8>)> {
+                                let img = image::load_from_memory(&bytes).ok()?;
+                                let rgba = img.resize(180, 260, FilterType::Triangle).to_rgba8();
+                                let (w, h) = rgba.dimensions();
+                                Some((w, h, rgba.into_raw()))
+                            }).await.ok().flatten();
+                            if let Some((w, h, raw)) = dec {
+                                let target_id = item_id.clone();
+                                let ui_u = ui_i.clone();
+                                let lg_u = lg.clone();
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if lg_u.load(Ordering::SeqCst) != my_lgen { return; }
+                                    if let Some(ui) = ui_u.upgrade() {
+                                        let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+                                        buf.make_mut_bytes().copy_from_slice(&raw);
+                                        let img = Image::from_rgba8(buf);
+                                        let m = ui.get_library_items();
+                                        for r in 0..m.row_count() {
+                                            if let Some(mut it) = m.row_data(r) {
+                                                if it.id.as_str() == target_id {
+                                                    it.cover = img.clone();
+                                                    it.has_cover = true;
+                                                    m.set_row_data(r, it.clone());
+                                                    if ui.get_has_selected_item() && ui.get_selected_item().id.as_str() == target_id {
+                                                        ui.set_selected_item(it);
+                                                    }
+                                                    break;
                                                 }
-                                                break;
                                             }
                                         }
                                     }
-                                }
+                                });
                             }
-                        });
-                    }
-                });
+                        }
+                    });
+                }
             }
         });
     }
@@ -3879,6 +4136,7 @@ fn run_mobile_app() -> anyhow::Result<()> {
         ui.invoke_spotify_load_library();
         ui.invoke_spotify_refresh_devices();
     }
+    ui.invoke_search_video_addons(SharedString::from(""));
     let init_src = ui.get_selected_manga_source();
     ui.invoke_search_manga(SharedString::from(""), init_src);
     ui.invoke_select_library_list(SharedString::from("Favorites"));

@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.inputmethod.InputMethodManager
 import android.provider.OpenableColumns
 import androidx.annotation.OptIn
 import androidx.core.content.FileProvider
@@ -435,21 +437,68 @@ class OmniMediaActivity : NativeActivity() {
     }
 
     // === Embedded Media3 Audio Controls (Backed by MusicPlaybackService -> Spotify-style Dropdown Bar!) ===
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val code = event.keyCode
+        if (event.action == KeyEvent.ACTION_UP &&
+            (code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER)
+        ) {
+            try {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                val tok = window?.decorView?.windowToken
+                if (tok != null) imm?.hideSoftInputFromWindow(tok, 0)
+            } catch (_: Throwable) {}
+            try {
+                nativeOnSafEvent("ime_submit", "", "", "", true)
+            } catch (_: Throwable) {}
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    fun hideSoftKeyboard() {
+        runOnUiThread {
+            try {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                val tok = window?.decorView?.windowToken
+                if (tok != null) imm?.hideSoftInputFromWindow(tok, 0)
+            } catch (_: Throwable) {}
+        }
+    }
+
     fun audioPlay(urlOrPath: String, title: String) {
-        audioPlayMeta(urlOrPath, title, "OmniMedia", "")
+        audioPlayMetaFull(urlOrPath, title, "OmniMedia", "", "")
     }
 
     fun audioPlayMeta(urlOrPath: String, title: String, artist: String, artworkUrl: String) {
+        audioPlayMetaFull(urlOrPath, title, artist, "", artworkUrl)
+    }
+
+    fun audioPlayMetaFull(
+        urlOrPath: String,
+        title: String,
+        artist: String,
+        album: String,
+        artworkUrl: String,
+    ) {
         val uri = if (urlOrPath.startsWith("http") || urlOrPath.startsWith("content://") || urlOrPath.startsWith("file://")) {
             Uri.parse(urlOrPath)
         } else {
             Uri.fromFile(File(urlOrPath))
         }
+        val cleanTitle = title.ifEmpty { "OmniMedia Audio" }
+        val cleanArtist = artist.ifEmpty { "OmniMedia" }
+        val cleanAlbum = album.trim()
         val metaBuilder = MediaMetadata.Builder()
-            .setTitle(title.ifEmpty { "OmniMedia Audio" })
-            .setArtist(artist.ifEmpty { "OmniMedia" })
+            .setTitle(cleanTitle)
+            .setDisplayTitle(cleanTitle)
+            .setArtist(cleanArtist)
+            .setSubtitle(if (cleanAlbum.isNotEmpty()) "$cleanArtist • $cleanAlbum" else cleanArtist)
+        if (cleanAlbum.isNotEmpty()) {
+            metaBuilder.setAlbumTitle(cleanAlbum)
+        }
         if (artworkUrl.startsWith("http")) {
             metaBuilder.setArtworkUri(Uri.parse(artworkUrl))
+        } else if (urlOrPath.startsWith("content://") || urlOrPath.startsWith("file://") || File(urlOrPath).isFile) {
+            metaBuilder.setArtworkUri(uri)
         }
         val item = MediaItem.Builder()
             .setUri(uri)

@@ -713,41 +713,68 @@ impl ExtensionManager {
 
     pub async fn search_video_addons(&self, query: &str) -> Result<Vec<VideoCatalogItem>> {
         let q = query.trim();
-        if q.is_empty() { return Ok(vec![]); }
-
-        let movie_url = format!("https://v3-cinemeta.strem.io/catalog/movie/top/search={}.json", urlencoding(q));
-        let series_url = format!("https://v3-cinemeta.strem.io/catalog/series/top/search={}.json", urlencoding(q));
+        let (movie_url, series_url, per_cat_limit) = if q.is_empty() {
+            (
+                "https://v3-cinemeta.strem.io/catalog/movie/top.json".to_string(),
+                "https://v3-cinemeta.strem.io/catalog/series/top.json".to_string(),
+                24usize,
+            )
+        } else {
+            (
+                format!("https://v3-cinemeta.strem.io/catalog/movie/top/search={}.json", urlencoding(q)),
+                format!("https://v3-cinemeta.strem.io/catalog/series/top/search={}.json", urlencoding(q)),
+                18usize,
+            )
+        };
 
         let (m_res, s_res) = tokio::join!(
             self.net().get(&movie_url).send(),
             self.net().get(&series_url).send(),
         );
 
-        let mut results = Vec::new();
-        for (res, fallback_type) in [(s_res, "series"), (m_res, "movie")] {
+        let mut movies = Vec::new();
+        let mut series = Vec::new();
+        for (res, fallback_type, target) in [
+            (m_res, "movie", &mut movies),
+            (s_res, "series", &mut series),
+        ] {
             if let Ok(resp) = res {
                 if let Ok(val) = resp.json::<Value>().await {
                     if let Some(metas) = val["metas"].as_array() {
-                        for item in metas.iter().take(10) {
+                        for item in metas.iter().take(per_cat_limit) {
                             let id = item["id"].as_str().unwrap_or_default().to_string();
-                            if id.is_empty() || results.iter().any(|r: &VideoCatalogItem| r.id == id) { continue; }
+                            if id.is_empty() || target.iter().any(|r: &VideoCatalogItem| r.id == id) { continue; }
                             let mtype = item["type"].as_str().unwrap_or(fallback_type).to_string();
                             let title = item["name"].as_str().unwrap_or("Unknown").to_string();
                             let year = item["releaseInfo"].as_str().unwrap_or("").to_string();
                             let desc = item["description"].as_str().unwrap_or("").to_string();
                             let poster = item["poster"].as_str().map(String::from);
-                            results.push(VideoCatalogItem {
+                            target.push(VideoCatalogItem {
                                 id,
                                 media_type: mtype,
                                 title,
                                 year,
                                 description: desc,
                                 poster_url: poster,
-                                addon_name: "Cinemeta".into(),
+                                addon_name: if q.is_empty() { "Popular".into() } else { "Cinemeta".into() },
                             });
                         }
                     }
                 }
+            }
+        }
+
+        // Interleave Movies & Series cleanly so Popular & Search show a balanced mix right from row 1!
+        let mut results = Vec::with_capacity(movies.len() + series.len());
+        let max_len = movies.len().max(series.len());
+        let mut m_iter = movies.into_iter();
+        let mut s_iter = series.into_iter();
+        for _ in 0..max_len {
+            if let Some(m) = m_iter.next() {
+                if !results.iter().any(|r: &VideoCatalogItem| r.id == m.id) { results.push(m); }
+            }
+            if let Some(s) = s_iter.next() {
+                if !results.iter().any(|r: &VideoCatalogItem| r.id == s.id) { results.push(s); }
             }
         }
         Ok(results)
