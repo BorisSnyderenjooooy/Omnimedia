@@ -89,17 +89,18 @@ impl TrackerAggregator {
         Ok(results)
     }
 
-    pub async fn search_steam_games(&self, query: &str) -> Result<Vec<MediaItem>> {
+    async fn steam_storesearch_raw(&self, term: &str, limit: usize) -> Vec<MediaItem> {
         let url = format!(
             "https://store.steampowered.com/api/storesearch/?term={}&l=english&cc=US",
-            urlencoding(query)
+            urlencoding(term)
         );
-        let resp: Value = self.http().get(&url).send().await?.json().await?;
+        let Ok(resp) = self.http().get(&url).send().await else { return vec![]; };
+        let Ok(val) = resp.json::<Value>().await else { return vec![]; };
+        let Some(arr) = val["items"].as_array() else { return vec![]; };
         let mut items = Vec::new();
-        let Some(arr) = resp["items"].as_array() else { return Ok(items); };
-
-        for (idx, g) in arr.iter().take(6).enumerate() {
+        for (idx, g) in arr.iter().take(limit).enumerate() {
             let app_id = g["id"].as_u64().unwrap_or(0);
+            if app_id == 0 { continue; }
             let title = g["name"].as_str().unwrap_or("Unknown Game").to_string();
             let mut item = MediaItem::new(title, MediaType::Game, "Steam".into());
             item.id = format!("steam:{}", app_id);
@@ -112,10 +113,270 @@ impl TrackerAggregator {
             if let Some(meta) = g["metascore"].as_str().and_then(|s| s.parse::<f32>().ok()) {
                 item.rating = Some(meta / 10.0);
             }
-            item.popularity = (100.0 - (idx as f32 * 10.0)).max(10.0);
+            item.popularity = (100.0 - (idx as f32 * 8.0)).max(15.0);
             items.push(item);
         }
+        items
+    }
 
+    async fn search_cheapshark_games(&self, query: &str) -> Vec<MediaItem> {
+        let url = format!(
+            "https://www.cheapshark.com/api/1.0/games?title={}&limit=8",
+            urlencoding(query)
+        );
+        let Ok(resp) = self.http().get(&url).send().await else { return vec![]; };
+        let Ok(val) = resp.json::<Value>().await else { return vec![]; };
+        let Some(arr) = val.as_array() else { return vec![]; };
+        let mut items = Vec::new();
+        for (idx, g) in arr.iter().take(8).enumerate() {
+            let title = g["external"].as_str().unwrap_or("").trim().to_string();
+            if title.is_empty() { continue; }
+            let steam_id = g["steamAppID"].as_str().and_then(|s| s.parse::<u64>().ok());
+            let mut item = MediaItem::new(title.clone(), MediaType::Game, "Steam".into());
+            if let Some(app_id) = steam_id {
+                item.id = format!("steam:{}", app_id);
+                item.tracker_ids.steam = Some(app_id);
+                item.external_url = Some(format!("https://store.steampowered.com/app/{}", app_id));
+                item.cover_url = Some(format!(
+                    "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{}/header.jpg",
+                    app_id
+                ));
+            } else {
+                let gid = g["gameID"].as_str().unwrap_or("0");
+                item.id = format!("csgame:{}", gid);
+                item.source = "Games".into();
+                item.cover_url = g["thumb"].as_str().map(String::from);
+            }
+            item.popularity = (85.0 - (idx as f32 * 7.0)).max(10.0);
+            items.push(item);
+        }
+        items
+    }
+
+    async fn wiki_fuzzy_game_title(&self, query: &str) -> Option<String> {
+        let url = format!(
+            "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&srlimit=3&format=json",
+            urlencoding(&format!("{} video game", query))
+        );
+        let resp = self.http().get(&url).send().await.ok()?;
+        let val: Value = resp.json().await.ok()?;
+        if let Some(sugg) = val["query"]["searchinfo"]["suggestion"].as_str() {
+            let cleaned = sugg
+                .replace("video game", "")
+                .replace("game", "")
+                .trim()
+                .to_string();
+            if cleaned.len() >= 2 && cleaned.to_lowercase() != query.to_lowercase() {
+                return Some(cleaned);
+            }
+        }
+        if let Some(arr) = val["query"]["search"].as_array() {
+            for hit in arr {
+                if let Some(t) = hit["title"].as_str() {
+                    let clean = t.split(" (").next().unwrap_or(t).trim().to_string();
+                    if clean.len() >= 2 && clean.to_lowercase() != query.to_lowercase() {
+                        return Some(clean);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub async fn search_steam_games(&self, query: &str) -> Result<Vec<MediaItem>> {
+        // Run exact Steam search + CheapShark concurrently (~200ms!)
+        let (mut items, cs_items) = tokio::join!(
+            self.steam_storesearch_raw(query, 8),
+            self.search_cheapshark_games(query),
+        );
+
+        for c in cs_items {
+            if !items.iter().any(|x| x.id == c.id || x.title.eq_ignore_ascii_case(&c.title)) {
+                items.push(c);
+            }
+        }
+
+        // Typo/fuzzy fallback (e.g. "dishonered" -> "Dishonored"): ask Wikipedia Lucene, then re-query Steam!
+        if items.len() < 2 {
+            if let Some(corrected) = self.wiki_fuzzy_game_title(query).await {
+                let fuzzy_items = self.steam_storesearch_raw(&corrected, 8).await;
+                for f in fuzzy_items {
+                    if !items.iter().any(|x| x.id == f.id || x.title.eq_ignore_ascii_case(&f.title)) {
+                        items.push(f);
+                    }
+                }
+            }
+        }
+
+        Ok(items)
+    }
+
+    pub async fn search_cinemeta_filmtv(&self, query: &str) -> Result<Vec<MediaItem>> {
+        let m_url = format!("https://v3-cinemeta.strem.io/catalog/movie/top/search={}.json", urlencoding(query));
+        let s_url = format!("https://v3-cinemeta.strem.io/catalog/series/top/search={}.json", urlencoding(query));
+        let (m_res, s_res) = tokio::join!(self.http().get(&m_url).send(), self.http().get(&s_url).send());
+        let mut out = Vec::new();
+        for (res, mtype, tag) in [(m_res, MediaType::Film, "movie"), (s_res, MediaType::Series, "series")] {
+            if let Ok(resp) = res {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(arr) = val["metas"].as_array() {
+                        for (idx, m) in arr.iter().take(6).enumerate() {
+                            let id = m["id"].as_str().unwrap_or_default();
+                            if id.is_empty() { continue; }
+                            let title = m["name"].as_str().unwrap_or("Unknown").to_string();
+                            let mut item = MediaItem::new(title, mtype.clone(), "Cinemeta".into());
+                            item.id = format!("cinemeta:{}:{}", tag, id);
+                            item.description = m["description"].as_str().unwrap_or("No synopsis available.").to_string();
+                            item.year = m["releaseInfo"].as_str().and_then(|s| s.get(0..4)).and_then(|y| y.parse().ok());
+                            item.rating = m["imdbRating"].as_str().and_then(|r| r.parse::<f32>().ok());
+                            item.cover_url = m["poster"].as_str().map(String::from);
+                            if id.starts_with("tt") {
+                                item.tracker_ids.imdb = Some(id.to_string());
+                                item.external_url = Some(format!("https://www.imdb.com/title/{}/", id));
+                            }
+                            item.popularity = (90.0 - (idx as f32 * 8.0)).max(20.0);
+                            out.push(item);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn trending_steam_games(&self) -> Result<Vec<MediaItem>> {
+        let resp: Value = self
+            .http()
+            .get("https://store.steampowered.com/api/featuredcategories/?l=english&cc=US")
+            .send()
+            .await?
+            .json()
+            .await?;
+        let mut items = Vec::new();
+        for cat in ["top_sellers", "specials", "new_releases"] {
+            if let Some(arr) = resp[cat]["items"].as_array() {
+                for (idx, g) in arr.iter().take(8).enumerate() {
+                    let app_id = g["id"].as_u64().unwrap_or(0);
+                    if app_id == 0 { continue; }
+                    let id = format!("steam:{}", app_id);
+                    if items.iter().any(|x: &MediaItem| x.id == id) { continue; }
+                    let title = g["name"].as_str().unwrap_or("Steam Game").to_string();
+                    let mut item = MediaItem::new(title, MediaType::Game, "Steam Top".into());
+                    item.id = id;
+                    item.tracker_ids.steam = Some(app_id);
+                    item.external_url = Some(format!("https://store.steampowered.com/app/{}", app_id));
+                    item.cover_url = g["large_capsule_image"]
+                        .as_str()
+                        .or_else(|| g["header_image"].as_str())
+                        .map(String::from)
+                        .or_else(|| Some(format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{}/header.jpg", app_id)));
+                    item.description = if cat == "top_sellers" {
+                        "Trending Top Seller on Steam".into()
+                    } else if cat == "specials" {
+                        "Featured Special on Steam".into()
+                    } else {
+                        "Popular New Release on Steam".into()
+                    };
+                    item.popularity = (100.0 - (idx as f32 * 5.0)).max(20.0);
+                    items.push(item);
+                    if items.len() >= 10 { return Ok(items); }
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    pub async fn trending_filmtv(&self) -> Result<Vec<MediaItem>> {
+        let (m_res, s_res) = tokio::join!(
+            self.http().get("https://v3-cinemeta.strem.io/catalog/movie/top.json").send(),
+            self.http().get("https://v3-cinemeta.strem.io/catalog/series/top.json").send(),
+        );
+        let mut movies = Vec::new();
+        let mut series = Vec::new();
+        for (res, mtype, tag, target) in [
+            (m_res, MediaType::Film, "movie", &mut movies),
+            (s_res, MediaType::Series, "series", &mut series),
+        ] {
+            if let Ok(resp) = res {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(arr) = val["metas"].as_array() {
+                        for (idx, m) in arr.iter().take(8).enumerate() {
+                            let id = m["id"].as_str().unwrap_or_default();
+                            if id.is_empty() { continue; }
+                            let title = m["name"].as_str().unwrap_or("Unknown").to_string();
+                            let mut item = MediaItem::new(title, mtype.clone(), "Trending".into());
+                            item.id = format!("cinemeta:{}:{}", tag, id);
+                            item.description = m["description"].as_str().unwrap_or("Popular movie/series.").to_string();
+                            item.year = m["releaseInfo"].as_str().and_then(|s| s.get(0..4)).and_then(|y| y.parse().ok());
+                            item.rating = m["imdbRating"].as_str().and_then(|r| r.parse::<f32>().ok());
+                            item.cover_url = m["poster"].as_str().map(String::from);
+                            if id.starts_with("tt") {
+                                item.tracker_ids.imdb = Some(id.to_string());
+                                item.external_url = Some(format!("https://www.imdb.com/title/{}/", id));
+                            }
+                            item.popularity = (98.0 - (idx as f32 * 5.0)).max(25.0);
+                            target.push(item);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let max_len = movies.len().max(series.len());
+        let mut mi = movies.into_iter();
+        let mut si = series.into_iter();
+        for _ in 0..max_len {
+            if let Some(m) = mi.next() { out.push(m); }
+            if let Some(s) = si.next() { out.push(s); }
+        }
+        Ok(out)
+    }
+
+    pub async fn trending_anime(&self) -> Result<Vec<MediaItem>> {
+        let gql = serde_json::json!({
+            "query": "query { Page(perPage: 10) { media(type: ANIME, sort: [TRENDING_DESC, POPULARITY_DESC]) { id title { romaji english } seasonYear averageScore popularity description(asHtml: false) coverImage { large } studios(isMain: true) { nodes { name } } siteUrl } } }"
+        });
+        let resp: Value = self.http().post("https://graphql.anilist.co").json(&gql).send().await?.json().await?;
+        let mut items = Vec::new();
+        if let Some(arr) = resp["data"]["Page"]["media"].as_array() {
+            for (idx, m) in arr.iter().enumerate() {
+                let title = m["title"]["english"].as_str().or_else(|| m["title"]["romaji"].as_str()).unwrap_or("Unknown Anime").to_string();
+                let mut item = MediaItem::new(title, MediaType::Anime, "AniList Hot".into());
+                item.creator = m["studios"]["nodes"].as_array().and_then(|n| n.first()).and_then(|s| s["name"].as_str()).unwrap_or("Anime Studio").to_string();
+                item.description = strip_html(m["description"].as_str().unwrap_or("Trending anime."));
+                item.year = m["seasonYear"].as_i64().map(|y| y as i32);
+                item.rating = m["averageScore"].as_f64().map(|s| (s / 10.0) as f32);
+                item.cover_url = m["coverImage"]["large"].as_str().map(String::from);
+                item.external_url = m["siteUrl"].as_str().map(String::from);
+                item.tracker_ids.anilist = m["id"].as_u64();
+                if let Some(aid) = item.tracker_ids.anilist { item.id = format!("anilist:{}", aid); }
+                item.popularity = (96.0 - (idx as f32 * 5.0)).max(25.0);
+                items.push(item);
+            }
+        }
+        Ok(items)
+    }
+
+    pub async fn trending_music(&self) -> Result<Vec<MediaItem>> {
+        let resp: Value = self.http().get("https://api.deezer.com/chart/0/tracks?limit=10").send().await?.json().await?;
+        let mut items = Vec::new();
+        if let Some(arr) = resp["data"].as_array() {
+            for (idx, t) in arr.iter().enumerate() {
+                let title = t["title"].as_str().unwrap_or("Track").to_string();
+                let artist = t["artist"]["name"].as_str().unwrap_or("Artist");
+                let album = t["album"]["title"].as_str().unwrap_or("Single");
+                let duration = t["duration"].as_u64().unwrap_or(0);
+                let mut item = MediaItem::new(title, MediaType::Music, "Deezer Top".into());
+                item.creator = format!("Artist: {}", artist);
+                item.description = format!("Album: {} • {}:{:02}", album, duration / 60, duration % 60);
+                item.cover_url = t["album"]["cover_medium"].as_str().map(String::from);
+                item.external_url = t["link"].as_str().map(String::from);
+                item.tracker_ids.deezer = t["id"].as_u64();
+                if let Some(did) = item.tracker_ids.deezer { item.id = format!("deezer:{}", did); }
+                item.popularity = (94.0 - (idx as f32 * 5.0)).max(20.0);
+                items.push(item);
+            }
+        }
         Ok(items)
     }
 
@@ -317,6 +578,16 @@ pub fn relevance_score(query: &str, item: &MediaItem) -> f32 {
     if !q_tokens.is_empty() {
         let matched = q_tokens.iter().filter(|tok| t.contains(**tok) || c.contains(**tok)).count();
         score += 30.0 * (matched as f32 / q_tokens.len() as f32);
+    }
+    // Character bigram fuzzy similarity (handles typos like "dishonered" -> "Dishonored"!)
+    let qb: Vec<char> = q.chars().collect();
+    let tb: Vec<char> = t.chars().collect();
+    if qb.len() >= 3 && tb.len() >= 3 {
+        let q_pairs: Vec<(char, char)> = qb.windows(2).map(|w| (w[0], w[1])).collect();
+        let t_pairs: Vec<(char, char)> = tb.windows(2).map(|w| (w[0], w[1])).collect();
+        let common = q_pairs.iter().filter(|p| t_pairs.contains(p)).count();
+        let sim = (2.0 * common as f32) / ((q_pairs.len() + t_pairs.len()) as f32);
+        score += sim * 85.0;
     }
     let extra_len = (t.len() as f32 - q.len() as f32).max(0.0);
     score -= (extra_len * 0.4).min(24.0);

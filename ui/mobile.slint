@@ -15,6 +15,13 @@ export struct UiMediaItem {
     user_status: string,
     status_verb: string,
     is_saved: bool,
+    rank: int,
+}
+
+export struct UiListChoice {
+    name: string,
+    contains: bool,
+    item_count: int,
 }
 
 export struct UiSourceEntry {
@@ -315,6 +322,17 @@ export component MobileWindow inherits Window {
     in-out property <[string]> custom-lists: ["Favorites", "Watchlist", "Playing Now", "Manga to Read"];
     in-out property <string> active-library-list: "Favorites";
     in-out property <string> new-list-name: "";
+    // Add-to-List Picker Modal
+    in-out property <bool> list-picker-open: false;
+    in-out property <string> list-picker-item-id: "";
+    in-out property <string> list-picker-item-title: "";
+    in-out property <[UiListChoice]> list-picker-choices: [];
+    in-out property <string> list-picker-new-name: "";
+    // Hold-to-Drag Ranking State for My Lists
+    in-out property <bool> list-hold-pending: false;
+    in-out property <bool> list-drag-active: false;
+    in-out property <int> list-drag-origin: -1;
+    in-out property <int> list-drag-current: -1;
     in property <[UiMediaItem]> library-items: [];
 
     // Settings
@@ -398,12 +416,17 @@ export component MobileWindow inherits Window {
     callback music-next-track();
 
     callback trigger-search(string, string);
+    callback load-discover-recommendations(string);
     callback select-search-item(string);
     callback select-lib-item(string);
     callback open-official-page(string);
     callback find-in-movies(string);
     callback find-in-manga(string);
     callback save-to-list(string, string);
+    callback open-list-picker(string);
+    callback toggle-item-in-list(string, string);
+    callback create-list-and-add(string, string);
+    callback drag-list-item-move(int, int, float);
     callback create-list(string);
     callback delete-list(string);
     callback select-library-list(string);
@@ -1515,29 +1538,115 @@ export component MobileWindow inherits Window {
                 }
             }
 
-            // TAB 4: UNIFIED SEARCH, ITEM DETAILS (PICTURE + DESCRIPTION) & CUSTOM LISTS
+            // TAB 4: UNIFIED SEARCH, RECOMMENDATIONS, ADD-TO-LIST PICKER & RANKED DRAG-TO-REORDER LISTS
             if root.active-tab == 4 : VerticalBox {
                 padding: 8px;
                 spacing: 7px;
+
+                // 280ms Press-and-Hold Timer to engage Drag-to-Reorder without fighting normal scrolling
+                list-hold-timer := Timer {
+                    interval: 280ms;
+                    running: root.list-hold-pending && !root.list-drag-active;
+                    triggered => {
+                        root.list-drag-active = true;
+                        root.list-hold-pending = false;
+                        root.status-message = "Dragging #" + (root.list-drag-current + 1) + " - slide up or down to reorder";
+                    }
+                }
 
                 HorizontalBox {
                     height: 38px;
                     vertical-stretch: 0;
                     padding: 0px;
                     spacing: 6px;
-                    Button { text: "Discover"; primary: root.search-subtab == 0; clicked => { root.search-subtab = 0; } }
+                    Button { text: "Discover"; primary: root.search-subtab == 0; clicked => { root.search-subtab = 0; root.list-picker-open = false; } }
                     Button {
                         text: "My Lists";
                         primary: root.search-subtab == 1;
                         clicked => {
                             root.search-subtab = 1;
+                            root.list-picker-open = false;
                             root.select-library-list(root.active-library-list);
                         }
                     }
                 }
 
-                // Shared Rich Item Details Card (Picture + Full Description + Compact Action Row - ZERO stretching!)
-                if root.has-selected-item : Rectangle {
+                // Add-to-List Picker Modal Card (asks WHICH list to add to + lets you create a new list inline!)
+                if root.list-picker-open : Rectangle {
+                    vertical-stretch: 0;
+                    background: root.bg-card;
+                    border-radius: 10px;
+                    border-width: 2px;
+                    border-color: root.accent-color;
+                    VerticalBox {
+                        padding: 10px;
+                        spacing: 6px;
+                        HorizontalBox {
+                            height: 34px;
+                            padding: 0px;
+                            spacing: 6px;
+                            Text {
+                                text: "Add '" + root.list-picker-item-title + "' to list:";
+                                color: root.text-primary;
+                                font-size: 13px;
+                                font-weight: 700;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Button { text: "Done"; primary: true; clicked => { root.list-picker-open = false; } }
+                        }
+                        ScrollView {
+                            height: 144px;
+                            VerticalLayout {
+                                spacing: 5px;
+                                for ch in root.list-picker-choices : Rectangle {
+                                    height: 42px;
+                                    background: root.bg-main;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: ch.contains ? root.accent-color : root.border-card;
+                                    HorizontalBox {
+                                        padding: 6px;
+                                        spacing: 6px;
+                                        Text {
+                                            text: ch.name + " (" + ch.item_count + ")";
+                                            color: root.text-primary;
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            horizontal-stretch: 1;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Button {
+                                            text: ch.contains ? "In List" : "+ Add";
+                                            primary: !ch.contains;
+                                            clicked => { root.toggle-item-in-list(root.list-picker-item-id, ch.name); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalBox {
+                            height: 36px;
+                            padding: 0px;
+                            spacing: 5px;
+                            lp-new := LineEdit {
+                                text <=> root.list-picker-new-name;
+                                placeholder-text: "Or new list name...";
+                                accepted => { root.create-list-and-add(self.text, root.list-picker-item-id); }
+                            }
+                            Button {
+                                text: "+ Create & Add";
+                                primary: true;
+                                clicked => { root.create-list-and-add(lp-new.text, root.list-picker-item-id); }
+                            }
+                        }
+                    }
+                }
+
+                // Shared Rich Item Details Card (Picture + Full Description + Actions)
+                if root.has-selected-item && !root.list-picker-open : Rectangle {
                     vertical-stretch: 0;
                     background: root.bg-card;
                     border-radius: 10px;
@@ -1598,15 +1707,9 @@ export component MobileWindow inherits Window {
                             padding: 0px;
                             spacing: 4px;
                             Button {
-                                text: root.selected-item.is_saved ? "Remove" : ("+ " + root.active-library-list);
+                                text: root.selected-item.is_saved ? "Lists" : "+ List";
                                 primary: !root.selected-item.is_saved;
-                                clicked => {
-                                    if root.selected-item.is_saved {
-                                        root.remove-from-list(root.selected-item.id, root.active-library-list);
-                                    } else {
-                                        root.save-to-list(root.selected-item.id, root.active-library-list);
-                                    }
-                                }
+                                clicked => { root.open-list-picker(root.selected-item.id); }
                             }
                             Button { text: "Streams"; clicked => { root.active-tab = 0; root.movies-subtab = 0; root.find-in-movies(root.selected-item.title); } }
                             Button { text: "Manga"; clicked => { root.active-tab = 1; root.manga-subtab = 0; root.find-in-manga(root.selected-item.title); } }
@@ -1615,25 +1718,80 @@ export component MobileWindow inherits Window {
                     }
                 }
 
-                // Subtab 0: Discover (Fast Unified Search with Cover Pics + Descriptions + No Duplicates!)
+                // Subtab 0: Discover (Fast Typo-Tolerant Search + Live Recommendations + Add-to-List Picker!)
                 if root.search-subtab == 0 : VerticalBox {
                     padding: 0px;
                     spacing: 6px;
                     vertical-stretch: 1;
                     HorizontalBox {
+                        height: 36px;
+                        vertical-stretch: 0;
                         padding: 0px;
                         spacing: 3px;
-                        Button { text: "All"; primary: root.search-category == "All"; clicked => { root.search-category = "All"; } }
-                        Button { text: "Games"; primary: root.search-category == "Games"; clicked => { root.search-category = "Games"; } }
-                        Button { text: "Film/TV"; primary: root.search-category == "Film/TV"; clicked => { root.search-category = "Film/TV"; } }
-                        Button { text: "Anime"; primary: root.search-category == "Anime"; clicked => { root.search-category = "Anime"; } }
-                        Button { text: "Music"; primary: root.search-category == "Music"; clicked => { root.search-category = "Music"; } }
+                        Button {
+                            text: "All";
+                            primary: root.search-category == "All";
+                            clicked => {
+                                root.search-category = "All";
+                                if root.search-query == "" { root.load-discover-recommendations("All"); }
+                                else { root.trigger-search(root.search-query, "All"); }
+                            }
+                        }
+                        Button {
+                            text: "Games";
+                            primary: root.search-category == "Games";
+                            clicked => {
+                                root.search-category = "Games";
+                                if root.search-query == "" { root.load-discover-recommendations("Games"); }
+                                else { root.trigger-search(root.search-query, "Games"); }
+                            }
+                        }
+                        Button {
+                            text: "Film/TV";
+                            primary: root.search-category == "Film/TV";
+                            clicked => {
+                                root.search-category = "Film/TV";
+                                if root.search-query == "" { root.load-discover-recommendations("Film/TV"); }
+                                else { root.trigger-search(root.search-query, "Film/TV"); }
+                            }
+                        }
+                        Button {
+                            text: "Anime";
+                            primary: root.search-category == "Anime";
+                            clicked => {
+                                root.search-category = "Anime";
+                                if root.search-query == "" { root.load-discover-recommendations("Anime"); }
+                                else { root.trigger-search(root.search-query, "Anime"); }
+                            }
+                        }
+                        Button {
+                            text: "Music";
+                            primary: root.search-category == "Music";
+                            clicked => {
+                                root.search-category = "Music";
+                                if root.search-query == "" { root.load-discover-recommendations("Music"); }
+                                else { root.trigger-search(root.search-query, "Music"); }
+                            }
+                        }
                     }
                     HorizontalBox {
+                        height: 38px;
+                        vertical-stretch: 0;
                         padding: 0px;
-                        spacing: 6px;
-                        us-in := LineEdit { text <=> root.search-query; placeholder-text: "Search Steam, Film/TV, Anime, Music..."; accepted => { root.trigger-search(self.text, root.search-category); } }
+                        spacing: 5px;
+                        us-in := LineEdit {
+                            text <=> root.search-query;
+                            placeholder-text: "Search games, shows, anime, music...";
+                            accepted => { root.trigger-search(self.text, root.search-category); }
+                        }
                         Button { text: "Go"; primary: true; clicked => { root.trigger-search(us-in.text, root.search-category); } }
+                        Button {
+                            text: "Recs";
+                            clicked => {
+                                root.search-query = "";
+                                root.load-discover-recommendations(root.search-category);
+                            }
+                        }
                     }
                     ListView {
                         vertical-stretch: 1;
@@ -1670,15 +1828,9 @@ export component MobileWindow inherits Window {
                                     alignment: center;
                                     Button { text: "Info"; clicked => { root.select-search-item(item.id); } }
                                     Button {
-                                        text: item.is_saved ? "Saved" : "+ Save";
+                                        text: item.is_saved ? "Lists" : "+ List";
                                         primary: !item.is_saved;
-                                        clicked => {
-                                            if item.is_saved {
-                                                root.remove-from-list(item.id, root.active-library-list);
-                                            } else {
-                                                root.save-to-list(item.id, root.active-library-list);
-                                            }
-                                        }
+                                        clicked => { root.open-list-picker(item.id); }
                                     }
                                 }
                             }
@@ -1686,12 +1838,14 @@ export component MobileWindow inherits Window {
                     }
                 }
 
-                // Subtab 1: My Lists (Cover Pics + Descriptions + One-Tap Remove + Detail View!)
+                // Subtab 1: My Lists (Numbered 1. 2. 3. + Hold to Drag & Reorder Live!)
                 if root.search-subtab == 1 : VerticalBox {
                     padding: 0px;
                     spacing: 6px;
                     vertical-stretch: 1;
                     HorizontalBox {
+                        height: 38px;
+                        vertical-stretch: 0;
                         padding: 0px;
                         spacing: 6px;
                         ComboBox {
@@ -1703,6 +1857,8 @@ export component MobileWindow inherits Window {
                         Button { text: "Del List"; clicked => { root.delete-list(root.active-library-list); } }
                     }
                     HorizontalBox {
+                        height: 38px;
+                        vertical-stretch: 0;
                         padding: 0px;
                         spacing: 5px;
                         nl-in := LineEdit { text <=> root.new-list-name; placeholder-text: "Create new list..."; accepted => { root.create-list(self.text); } }
@@ -1710,49 +1866,122 @@ export component MobileWindow inherits Window {
                         Button { text: "Exp"; clicked => { root.export-playlist(); } }
                         Button { text: "Imp"; clicked => { root.import-playlist(); } }
                     }
-                    ListView {
+                    Text {
+                        text: root.list-drag-active
+                            ? ("Dragging #" + (root.list-drag-current + 1) + " - slide up or down, release to drop")
+                            : "Hold any entry for a moment, then drag up or down to rank (1, 2, 3...)";
+                        color: root.list-drag-active ? #4ade80 : root.text-muted;
+                        font-size: 10px;
+                        font-weight: root.list-drag-active ? 700 : 400;
+                    }
+                    Flickable {
                         vertical-stretch: 1;
-                        for item in root.library-items : Rectangle {
-                            height: 94px;
-                            background: root.bg-card;
-                            border-radius: 8px;
-                            border-width: 1px;
-                            border-color: root.border-card;
-                            HorizontalBox {
-                                padding: 7px;
-                                spacing: 8px;
-                                Rectangle {
-                                    width: 52px;
-                                    height: 78px;
-                                    background: root.bg-main;
-                                    border-radius: 5px;
-                                    clip: true;
-                                    if item.has_cover : Image { source: item.cover; width: 100%; height: 100%; image-fit: cover; }
-                                    if !item.has_cover : Text { text: item.media_type; color: root.text-muted; font-size: 9px; horizontal-alignment: center; vertical-alignment: center; }
-                                }
-                                VerticalBox {
-                                    padding: 0px;
-                                    spacing: 2px;
-                                    horizontal-stretch: 1;
-                                    alignment: center;
-                                    Text { text: item.title; color: root.text-primary; font-size: 13px; font-weight: 700; overflow: elide; }
-                                    Text { text: item.media_type + " | " + item.year + " | " + item.source; color: root.accent-color; font-size: 10px; overflow: elide; }
-                                    Text { text: item.description; color: root.text-muted; font-size: 10px; overflow: elide; }
-                                }
-                                VerticalBox {
-                                    padding: 0px;
-                                    spacing: 4px;
-                                    alignment: center;
-                                    HorizontalBox {
+                        interactive: !root.list-drag-active;
+                        content-height: lib-rank-col.preferred-height + 16px;
+                        lib-rank-col := VerticalLayout {
+                            width: 100%;
+                            spacing: 6px;
+                            padding: 0px;
+                            for item[idx] in root.library-items : Rectangle {
+                                height: 94px;
+                                background: (root.list-drag-active && root.list-drag-current == idx) ? #233044 : root.bg-card;
+                                border-radius: 8px;
+                                border-width: (root.list-drag-active && root.list-drag-current == idx) ? 2px : 1px;
+                                border-color: (root.list-drag-active && root.list-drag-current == idx) ? #4ade80 : root.border-card;
+                                HorizontalBox {
+                                    padding: 6px;
+                                    spacing: 6px;
+                                    // Hold-to-Drag Area covering Rank Badge + Cover + Text!
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        background: transparent;
+                                        TouchArea {
+                                            pointer-event(ev) => {
+                                                if ev.kind == PointerEventKind.down {
+                                                    root.list-drag-origin = idx;
+                                                    root.list-drag-current = idx;
+                                                    root.list-hold-pending = true;
+                                                } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+                                                    root.list-hold-pending = false;
+                                                    if root.list-drag-active {
+                                                        root.list-drag-active = false;
+                                                        root.status-message = "Saved list ranking";
+                                                    }
+                                                    root.list-drag-origin = -1;
+                                                    root.list-drag-current = -1;
+                                                }
+                                            }
+                                            moved => {
+                                                if root.list-drag-active && root.list-drag-origin == idx {
+                                                    root.drag-list-item-move(
+                                                        root.list-drag-origin,
+                                                        root.list-drag-current,
+                                                        (self.mouse-y - self.pressed-y) / 1px,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        HorizontalBox {
+                                            padding: 0px;
+                                            spacing: 7px;
+                                            Rectangle {
+                                                width: 30px;
+                                                height: 78px;
+                                                background: (root.list-drag-active && root.list-drag-current == idx) ? #4ade80 : root.bg-main;
+                                                border-radius: 5px;
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    spacing: 2px;
+                                                    Text {
+                                                        text: (idx + 1) + ".";
+                                                        color: (root.list-drag-active && root.list-drag-current == idx) ? #0a0c12 : root.accent-color;
+                                                        font-size: 13px;
+                                                        font-weight: 800;
+                                                        horizontal-alignment: center;
+                                                    }
+                                                    Text {
+                                                        text: "=";
+                                                        color: (root.list-drag-active && root.list-drag-current == idx) ? #0a0c12 : root.text-muted;
+                                                        font-size: 11px;
+                                                        horizontal-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                            Rectangle {
+                                                width: 50px;
+                                                height: 78px;
+                                                background: root.bg-main;
+                                                border-radius: 5px;
+                                                clip: true;
+                                                if item.has_cover : Image { source: item.cover; width: 100%; height: 100%; image-fit: cover; }
+                                                if !item.has_cover : Text { text: item.media_type; color: root.text-muted; font-size: 9px; horizontal-alignment: center; vertical-alignment: center; }
+                                            }
+                                            VerticalBox {
+                                                padding: 0px;
+                                                spacing: 2px;
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                Text { text: item.title; color: root.text-primary; font-size: 13px; font-weight: 700; overflow: elide; }
+                                                Text { text: item.media_type + " | " + item.year + " | " + item.source; color: root.accent-color; font-size: 10px; overflow: elide; }
+                                                Text { text: item.description; color: root.text-muted; font-size: 10px; overflow: elide; }
+                                            }
+                                        }
+                                    }
+                                    VerticalBox {
                                         padding: 0px;
                                         spacing: 4px;
-                                        Button { text: "Info"; clicked => { root.select-lib-item(item.id); } }
-                                        Button { text: "Del"; clicked => { root.remove-from-list(item.id, root.active-library-list); } }
-                                    }
-                                    Button {
-                                        text: item.user_status != "" ? item.user_status : item.status_verb;
-                                        primary: item.user_status != "";
-                                        clicked => { root.toggle-media-completion(item.id, item.status_verb); }
+                                        alignment: center;
+                                        HorizontalBox {
+                                            padding: 0px;
+                                            spacing: 4px;
+                                            Button { text: "Info"; clicked => { root.select-lib-item(item.id); } }
+                                            Button { text: "Del"; clicked => { root.remove-from-list(item.id, root.active-library-list); } }
+                                        }
+                                        Button {
+                                            text: item.user_status != "" ? item.user_status : item.status_verb;
+                                            primary: item.user_status != "";
+                                            clicked => { root.toggle-media-completion(item.id, item.status_verb); }
+                                        }
                                     }
                                 }
                             }

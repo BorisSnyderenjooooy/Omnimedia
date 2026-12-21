@@ -151,7 +151,16 @@ impl Database {
             let _ = self.set_setting("migrated_v3_lists", "1");
         }
 
+        let _ = self.conn.execute(
+            "ALTER TABLE list_entries ADD COLUMN position INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         let _ = self.deduplicate_all_lists();
+        if let Ok(lists) = self.get_lists() {
+            for lname in lists {
+                let _ = self.ensure_list_positions(&lname);
+            }
+        }
         Ok(())
     }
 
@@ -232,17 +241,118 @@ impl Database {
             .is_ok()
     }
 
+    pub fn is_in_any_list(&self, media_id: &str, title: &str, media_type: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM list_entries le
+                 INNER JOIN media_items m ON m.id = le.media_id
+                 WHERE le.media_id = ?1 OR (LOWER(TRIM(m.title)) = LOWER(TRIM(?2)) AND m.media_type = ?3)
+                 LIMIT 1",
+                params![media_id, title, media_type],
+                |_| Ok(1i32),
+            )
+            .is_ok()
+    }
+
+    pub fn get_lists_with_counts(&self) -> Result<Vec<(String, usize)>> {
+        let lists = self.get_lists()?;
+        let mut out = Vec::with_capacity(lists.len());
+        for name in lists {
+            let cnt: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM list_entries WHERE list_name = ?1",
+                    params![name],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            out.push((name, cnt.max(0) as usize));
+        }
+        Ok(out)
+    }
+
+    pub fn ensure_list_positions(&self, list_name: &str) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT media_id, position FROM list_entries WHERE list_name = ?1 ORDER BY position ASC, added_at ASC",
+        )?;
+        let rows: Vec<(String, i64)> = stmt
+            .query_map(params![list_name], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .flatten()
+            .collect();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let needs_fix = rows.iter().enumerate().any(|(idx, (_, pos))| *pos != idx as i64);
+        if needs_fix {
+            for (idx, (mid, _)) in rows.iter().enumerate() {
+                let _ = self.conn.execute(
+                    "UPDATE list_entries SET position = ?1 WHERE list_name = ?2 AND media_id = ?3",
+                    params![idx as i64, list_name, mid],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reorder_list_item(&self, list_name: &str, from_idx: usize, to_idx: usize) -> Result<()> {
+        self.ensure_list_positions(list_name)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT media_id FROM list_entries WHERE list_name = ?1 ORDER BY position ASC, added_at ASC",
+        )?;
+        let mut ids: Vec<String> = stmt
+            .query_map(params![list_name], |r| r.get(0))?
+            .flatten()
+            .collect();
+        if from_idx >= ids.len() || to_idx >= ids.len() || from_idx == to_idx {
+            return Ok(());
+        }
+        let moved = ids.remove(from_idx);
+        ids.insert(to_idx, moved);
+        for (idx, mid) in ids.iter().enumerate() {
+            self.conn.execute(
+                "UPDATE list_entries SET position = ?1 WHERE list_name = ?2 AND media_id = ?3",
+                params![idx as i64, list_name, mid],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_matching_from_list(&self, list_name: &str, media_id: &str, title: &str, media_type: &str) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT le.media_id FROM list_entries le
+             INNER JOIN media_items m ON m.id = le.media_id
+             WHERE le.list_name = ?1
+               AND (le.media_id = ?2 OR (LOWER(TRIM(m.title)) = LOWER(TRIM(?3)) AND m.media_type = ?4))",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![list_name, media_id, title, media_type], |r| r.get(0))?
+            .flatten()
+            .collect();
+        for mid in ids {
+            let _ = self.remove_from_list(list_name, &mid);
+        }
+        let _ = self.ensure_list_positions(list_name);
+        Ok(())
+    }
+
     pub fn add_to_list(&self, list_name: &str, item: &MediaItem) -> Result<bool> {
         self.create_list(list_name)?;
         if self.is_in_list(list_name, &item.id, &item.title, item.media_type.as_str()) {
-            // Update metadata/description/cover on existing item if IDs match, without inserting a duplicate!
             let _ = self.upsert_media(item);
             return Ok(false);
         }
         self.upsert_media(item)?;
+        let next_pos: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM list_entries WHERE list_name = ?1",
+                params![list_name],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
         self.conn.execute(
-            "INSERT OR IGNORE INTO list_entries (list_name, media_id, added_at) VALUES (?1, ?2, ?3)",
-            params![list_name, item.id, Utc::now().to_rfc3339()],
+            "INSERT OR IGNORE INTO list_entries (list_name, media_id, added_at, position) VALUES (?1, ?2, ?3, ?4)",
+            params![list_name, item.id, Utc::now().to_rfc3339(), next_pos],
         )?;
         Ok(true)
     }
@@ -289,6 +399,7 @@ impl Database {
         if count == 0 {
             let _ = self.conn.execute("UPDATE media_items SET is_favorite = 0 WHERE id = ?1", params![media_id]);
         }
+        let _ = self.ensure_list_positions(list_name);
         Ok(())
     }
 
@@ -300,7 +411,7 @@ impl Database {
              FROM media_items m
              INNER JOIN list_entries le ON m.id = le.media_id
              WHERE le.list_name = ?1
-             ORDER BY le.added_at DESC",
+             ORDER BY le.position ASC, le.added_at ASC",
         )?;
 
         let rows = stmt.query_map(params![list_name], |row| {

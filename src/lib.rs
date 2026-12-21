@@ -600,6 +600,7 @@ fn run_mobile_app() -> anyhow::Result<()> {
             user_status: status.into(),
             status_verb: verb.into(),
             is_saved,
+            rank: 0,
         }
     }
 
@@ -645,6 +646,8 @@ fn run_mobile_app() -> anyhow::Result<()> {
     let library_cache: Arc<Mutex<Vec<MediaItem>>> = Arc::new(Mutex::new(Vec::new()));
     let media_cover_cache: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
     let search_gen = Arc::new(AtomicU64::new(0));
+    let discover_query_cache: Arc<Mutex<HashMap<(String, String), Vec<MediaItem>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let discover_recs_cache: Arc<Mutex<HashMap<String, Vec<MediaItem>>>> = Arc::new(Mutex::new(HashMap::new()));
 
     // Boot saved settings
     {
@@ -874,7 +877,7 @@ fn run_mobile_app() -> anyhow::Result<()> {
                                                     0 => {
                                                         let q = ui.get_search_query();
                                                         let c = ui.get_search_category();
-                                                        if !q.trim().is_empty() { ui.invoke_trigger_search(q, c); }
+                                                        ui.invoke_trigger_search(q, c);
                                                     }
                                                     1 => {
                                                         let n = ui.get_new_list_name();
@@ -3453,7 +3456,98 @@ fn run_mobile_app() -> anyhow::Result<()> {
         });
     }
 
-    // === UNIFIED SEARCH (ULTRA-FAST PROGRESSIVE STREAMING — RESULTS IN ~300ms!), ITEM DETAILS & CUSTOM LISTS ===
+    // === UNIFIED SEARCH (TYPO-TOLERANT + CACHED + STREAMING), RECOMMENDATIONS, LIST PICKER & RANKED DRAG-TO-REORDER ===
+    fn spawn_discover_covers(
+        covers: Vec<(String, String)>,
+        my_gen: u64,
+        cstart: Arc<Mutex<HashSet<String>>>,
+        mcov: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        ext: Arc<ExtensionManager>,
+        ui_w: slint::Weak<MobileWindow>,
+        sgen: Arc<AtomicU64>,
+        rt: &Arc<tokio::runtime::Runtime>,
+    ) {
+        let pending_covs: Vec<(String, String)> = covers
+            .into_iter()
+            .filter(|(item_id, _)| {
+                !mcov.lock().unwrap().contains_key(item_id)
+                    && cstart.lock().unwrap().insert(item_id.clone())
+            })
+            .collect();
+        if pending_covs.is_empty() { return; }
+        let q_arc = Arc::new(pending_covs);
+        let cur = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..8 {
+            let q_c = q_arc.clone();
+            let cur_c = cur.clone();
+            let ext_i = ext.clone();
+            let ui_i = ui_w.clone();
+            let mcov_i = mcov.clone();
+            let sg_i = sgen.clone();
+            rt.spawn(async move {
+                loop {
+                    if sg_i.load(Ordering::SeqCst) != my_gen { break; }
+                    let idx = cur_c.fetch_add(1, Ordering::SeqCst);
+                    if idx >= q_c.len() { break; }
+                    let (item_id, curl) = &q_c[idx];
+                    let Some(bytes) = ext_i.fetch_image_bytes_cached(curl).await else { continue; };
+                    if sg_i.load(Ordering::SeqCst) != my_gen { break; }
+                    mcov_i.lock().unwrap().insert(item_id.clone(), bytes.clone());
+                    let dec = tokio::task::spawn_blocking(move || -> Option<(u32, u32, Vec<u8>)> {
+                        let img = image::load_from_memory(&bytes).ok()?;
+                        let rgba = img.resize(180, 260, FilterType::Triangle).to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        Some((w, h, rgba.into_raw()))
+                    }).await.ok().flatten();
+                    if let Some((w, h, raw)) = dec {
+                        let target_id = item_id.clone();
+                        let ui_u = ui_i.clone();
+                        let sg_u = sg_i.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if sg_u.load(Ordering::SeqCst) != my_gen { return; }
+                            if let Some(ui) = ui_u.upgrade() {
+                                let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+                                buf.make_mut_bytes().copy_from_slice(&raw);
+                                let img = Image::from_rgba8(buf);
+                                let m = ui.get_search_results();
+                                for r in 0..m.row_count() {
+                                    if let Some(mut it) = m.row_data(r) {
+                                        if it.id.as_str() == target_id {
+                                            it.cover = img.clone();
+                                            it.has_cover = true;
+                                            m.set_row_data(r, it.clone());
+                                            if ui.get_has_selected_item() && ui.get_selected_item().id.as_str() == target_id {
+                                                ui.set_selected_item(it);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        }
+    }
+
+    fn refresh_picker_choices_for_item(ui: &MobileWindow, db: &Database, item: &MediaItem) {
+        let lists = db.get_lists_with_counts().unwrap_or_default();
+        let choices: Vec<UiListChoice> = lists
+            .into_iter()
+            .map(|(name, cnt)| {
+                let contains = db.is_in_list(&name, &item.id, &item.title, item.media_type.as_str());
+                UiListChoice {
+                    name: name.into(),
+                    contains,
+                    item_count: cnt as i32,
+                }
+            })
+            .collect();
+        ui.set_list_picker_choices(ModelRc::new(VecModel::from(choices)));
+    }
+
+    // Load Trending Recommendations (Games, Film/TV, Anime, Music) — 0ms RAM cached & progressive!
     {
         let ui_w = ui.as_weak();
         let trk = trackers.clone();
@@ -3463,15 +3557,215 @@ fn run_mobile_app() -> anyhow::Result<()> {
         let sc = search_cache.clone();
         let mcov = media_cover_cache.clone();
         let sgen = search_gen.clone();
+        let rcache = discover_recs_cache.clone();
+        ui.on_load_discover_recommendations(move |cat| {
+            let cs = cat.to_string();
+            let my_gen = sgen.fetch_add(1, Ordering::SeqCst) + 1;
+            let sgen_c = sgen.clone();
+
+            if let Some(cached_items) = rcache.lock().unwrap().get(&cs).cloned() {
+                *sc.lock().unwrap() = cached_items.clone();
+                if let Some(ui) = ui_w.upgrade() {
+                    let g = db_c.lock().unwrap();
+                    let cov_guard = mcov.lock().unwrap();
+                    let covers: Vec<(String, String)> = cached_items
+                        .iter()
+                        .filter_map(|i| i.cover_url.clone().map(|u| (i.id.clone(), u)))
+                        .collect();
+                    let out: Vec<UiMediaItem> = cached_items
+                        .iter()
+                        .map(|i| {
+                            let saved = g.is_in_any_list(&i.id, &i.title, i.media_type.as_str());
+                            let img = cov_guard.get(&i.id).and_then(|b| bytes_to_slint_image(b, 180, 260));
+                            to_mobile_media(i, g.resolve_media_status(i), saved, img)
+                        })
+                        .collect();
+                    drop(cov_guard);
+                    drop(g);
+                    let cnt = out.len();
+                    ui.set_has_selected_item(false);
+                    ui.set_search_results(ModelRc::new(VecModel::from(out)));
+                    ui.set_status_message(SharedString::from(format!("Recommended ({} - {} picks)", cs, cnt)));
+                    let cstart = Arc::new(Mutex::new(HashSet::new()));
+                    spawn_discover_covers(covers, my_gen, cstart, mcov.clone(), ext.clone(), ui_w.clone(), sgen_c, &rt_c);
+                }
+                return;
+            }
+
+            sc.lock().unwrap().clear();
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_has_selected_item(false);
+                ui.set_search_results(ModelRc::new(VecModel::from(Vec::<UiMediaItem>::new())));
+                ui.set_status_message(SharedString::from(format!("Loading {} recommendations...", cs)));
+            }
+
+            let mut providers: Vec<&'static str> = Vec::new();
+            if cs == "All" || cs == "Games" { providers.push("games"); }
+            if cs == "All" || cs == "Film/TV" { providers.push("filmtv"); }
+            if cs == "All" || cs == "Anime" { providers.push("anime"); }
+            if cs == "All" || cs == "Music" { providers.push("music"); }
+
+            let merged: Arc<Mutex<HashMap<&'static str, Vec<MediaItem>>>> = Arc::new(Mutex::new(HashMap::new()));
+            let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(providers.len()));
+            let covers_started: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+
+            for prov in providers {
+                let trk_p = trk.clone();
+                let ext_p = ext.clone();
+                let db_p = db_c.clone();
+                let sc_p = sc.clone();
+                let mcov_p = mcov.clone();
+                let rcache_p = rcache.clone();
+                let merged_p = merged.clone();
+                let rem_p = remaining.clone();
+                let cstart_p = covers_started.clone();
+                let ui_p = ui_w.clone();
+                let sg_p = sgen_c.clone();
+                let rt_img = rt_c.clone();
+                let cs_p = cs.clone();
+
+                rt_c.spawn(async move {
+                    let cap = std::time::Duration::from_millis(3800);
+                    let batch = match prov {
+                        "games" => tokio::time::timeout(cap, trk_p.trending_steam_games()).await.ok().and_then(|r| r.ok()).unwrap_or_default(),
+                        "filmtv" => tokio::time::timeout(cap, trk_p.trending_filmtv()).await.ok().and_then(|r| r.ok()).unwrap_or_default(),
+                        "anime" => tokio::time::timeout(cap, trk_p.trending_anime()).await.ok().and_then(|r| r.ok()).unwrap_or_default(),
+                        "music" => tokio::time::timeout(cap, trk_p.trending_music()).await.ok().and_then(|r| r.ok()).unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    let left = rem_p.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+                    if sg_p.load(Ordering::SeqCst) != my_gen { return; }
+
+                    let snapshot = {
+                        let mut mg = merged_p.lock().unwrap();
+                        if !batch.is_empty() {
+                            mg.insert(prov, batch);
+                        }
+                        let order = ["games", "filmtv", "anime", "music"];
+                        let mut out: Vec<MediaItem> = Vec::new();
+                        let max_len = mg.values().map(|v| v.len()).max().unwrap_or(0);
+                        for i in 0..max_len {
+                            for k in order {
+                                if let Some(it) = mg.get(k).and_then(|v| v.get(i)) {
+                                    if !out.iter().any(|x| x.id == it.id) {
+                                        out.push(it.clone());
+                                    }
+                                }
+                            }
+                        }
+                        out
+                    };
+
+                    if left == 0 && !snapshot.is_empty() {
+                        rcache_p.lock().unwrap().insert(cs_p.clone(), snapshot.clone());
+                    }
+
+                    if snapshot.is_empty() {
+                        if left == 0 {
+                            let ui_e = ui_p.clone();
+                            let sg_e = sg_p.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if sg_e.load(Ordering::SeqCst) != my_gen { return; }
+                                if let Some(ui) = ui_e.upgrade() {
+                                    ui.set_status_message(SharedString::from("Could not load recommendations right now"));
+                                }
+                            });
+                        }
+                        return;
+                    }
+
+                    *sc_p.lock().unwrap() = snapshot.clone();
+                    let covers: Vec<(String, String)> = snapshot
+                        .iter()
+                        .filter_map(|i| i.cover_url.clone().map(|u| (i.id.clone(), u)))
+                        .collect();
+
+                    let ui_u = ui_p.clone();
+                    let db_u = db_p.clone();
+                    let mcov_u = mcov_p.clone();
+                    let sg_u = sg_p.clone();
+                    let cs_u = cs_p.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if sg_u.load(Ordering::SeqCst) != my_gen { return; }
+                        if let Some(ui) = ui_u.upgrade() {
+                            let g = db_u.lock().unwrap();
+                            let cov_guard = mcov_u.lock().unwrap();
+                            let out: Vec<UiMediaItem> = snapshot
+                                .iter()
+                                .map(|i| {
+                                    let saved = g.is_in_any_list(&i.id, &i.title, i.media_type.as_str());
+                                    let img = cov_guard.get(&i.id).and_then(|b| bytes_to_slint_image(b, 180, 260));
+                                    to_mobile_media(i, g.resolve_media_status(i), saved, img)
+                                })
+                                .collect();
+                            let cnt = out.len();
+                            ui.set_search_results(ModelRc::new(VecModel::from(out)));
+                            ui.set_status_message(SharedString::from(format!("Recommended ({} - {} picks)", cs_u, cnt)));
+                        }
+                    });
+
+                    spawn_discover_covers(covers, my_gen, cstart_p, mcov_p, ext_p, ui_p, sg_p, &rt_img);
+                });
+            }
+        });
+    }
+
+    // Fast Typo-Tolerant Progressive Search (with 0ms RAM Cache & Zero Hanging Status!)
+    {
+        let ui_w = ui.as_weak();
+        let trk = trackers.clone();
+        let ext = ext_mgr.clone();
+        let db_c = db.clone();
+        let rt_c = rt.clone();
+        let sc = search_cache.clone();
+        let mcov = media_cover_cache.clone();
+        let sgen = search_gen.clone();
+        let qcache = discover_query_cache.clone();
         let lsub = last_submit_ms.clone();
         ui.on_trigger_search(move |q, cat| {
             lsub.store(now_epoch_ms(), Ordering::SeqCst);
             let qs = q.trim().to_string();
-            if qs.is_empty() { return; }
-            android_bridge::hide_soft_keyboard();
             let cs = cat.to_string();
+            if qs.is_empty() {
+                if let Some(ui) = ui_w.upgrade() {
+                    ui.invoke_load_discover_recommendations(cat);
+                }
+                return;
+            }
+            android_bridge::hide_soft_keyboard();
             let my_gen = sgen.fetch_add(1, Ordering::SeqCst) + 1;
             let sgen_c = sgen.clone();
+            let cache_key = (qs.to_lowercase(), cs.clone());
+
+            if let Some(cached_items) = qcache.lock().unwrap().get(&cache_key).cloned() {
+                *sc.lock().unwrap() = cached_items.clone();
+                if let Some(ui) = ui_w.upgrade() {
+                    let g = db_c.lock().unwrap();
+                    let cov_guard = mcov.lock().unwrap();
+                    let covers: Vec<(String, String)> = cached_items
+                        .iter()
+                        .filter_map(|i| i.cover_url.clone().map(|u| (i.id.clone(), u)))
+                        .collect();
+                    let out: Vec<UiMediaItem> = cached_items
+                        .iter()
+                        .map(|i| {
+                            let saved = g.is_in_any_list(&i.id, &i.title, i.media_type.as_str());
+                            let img = cov_guard.get(&i.id).and_then(|b| bytes_to_slint_image(b, 180, 260));
+                            to_mobile_media(i, g.resolve_media_status(i), saved, img)
+                        })
+                        .collect();
+                    drop(cov_guard);
+                    drop(g);
+                    let cnt = out.len();
+                    ui.set_has_selected_item(false);
+                    ui.set_search_results(ModelRc::new(VecModel::from(out)));
+                    ui.set_status_message(SharedString::from(format!("Found {} results for '{}'", cnt, qs)));
+                    let cstart = Arc::new(Mutex::new(HashSet::new()));
+                    spawn_discover_covers(covers, my_gen, cstart, mcov.clone(), ext.clone(), ui_w.clone(), sgen_c, &rt_c);
+                }
+                return;
+            }
+
             let ui_w = ui_w.clone();
             let trk = trk.clone();
             let ext = ext.clone();
@@ -3494,11 +3788,12 @@ fn run_mobile_app() -> anyhow::Result<()> {
 
             let mut providers: Vec<&'static str> = Vec::new();
             if want_games { providers.push("steam"); }
-            if want_filmtv { providers.push("itunes"); providers.push("tvmaze"); providers.push("tmdb"); }
+            if want_filmtv { providers.push("cinemeta"); providers.push("itunes"); providers.push("tvmaze"); providers.push("tmdb"); }
             if want_anime { providers.push("anilist"); }
             if want_music { providers.push("deezer"); }
 
             let merged: Arc<Mutex<Vec<MediaItem>>> = Arc::new(Mutex::new(Vec::new()));
+            let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(providers.len()));
             let covers_started: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
             for prov in providers {
@@ -3507,17 +3802,21 @@ fn run_mobile_app() -> anyhow::Result<()> {
                 let db_p = db_bg.clone();
                 let sc_p = sc.clone();
                 let mcov_p = mcov.clone();
+                let qcache_p = qcache.clone();
                 let merged_p = merged.clone();
+                let rem_p = remaining.clone();
                 let cstart_p = covers_started.clone();
                 let ui_p = ui_w.clone();
                 let sg_p = sgen_c.clone();
                 let rt_img = rt_inner.clone();
                 let qs_p = qs.clone();
+                let ckey_p = cache_key.clone();
 
                 rt_c.spawn(async move {
-                    let cap = std::time::Duration::from_millis(3500);
+                    let cap = std::time::Duration::from_millis(3800);
                     let batch = match prov {
                         "steam" => tokio::time::timeout(cap, trk_p.search_steam_games(&qs_p)).await.ok().and_then(|r| r.ok()).unwrap_or_default(),
+                        "cinemeta" => tokio::time::timeout(cap, trk_p.search_cinemeta_filmtv(&qs_p)).await.ok().and_then(|r| r.ok()).unwrap_or_default(),
                         "itunes" => tokio::time::timeout(cap, trk_p.search_itunes_movies(&qs_p)).await.ok().and_then(|r| r.ok()).unwrap_or_default(),
                         "tvmaze" => tokio::time::timeout(cap, trk_p.search_tvmaze(&qs_p)).await.ok().and_then(|r| r.ok()).unwrap_or_default(),
                         "anilist" => tokio::time::timeout(cap, trk_p.search_anilist(&qs_p)).await.ok().and_then(|r| r.ok()).unwrap_or_default(),
@@ -3525,12 +3824,13 @@ fn run_mobile_app() -> anyhow::Result<()> {
                         "tmdb" => tokio::time::timeout(cap, trk_p.search_tmdb(&qs_p)).await.ok().and_then(|r| r.ok()).unwrap_or_default(),
                         _ => Vec::new(),
                     };
-                    if batch.is_empty() || sg_p.load(Ordering::SeqCst) != my_gen { return; }
+                    let left = rem_p.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+                    if sg_p.load(Ordering::SeqCst) != my_gen { return; }
 
                     let snapshot = {
                         let mut mg = merged_p.lock().unwrap();
                         for it in batch {
-                            if !mg.iter().any(|x| x.id == it.id) {
+                            if !mg.iter().any(|x| x.id == it.id || (x.media_type == it.media_type && x.title.eq_ignore_ascii_case(&it.title))) {
                                 mg.push(it);
                             }
                         }
@@ -3541,8 +3841,29 @@ fn run_mobile_app() -> anyhow::Result<()> {
                         });
                         mg.clone()
                     };
-                    *sc_p.lock().unwrap() = snapshot.clone();
 
+                    if left == 0 && !snapshot.is_empty() {
+                        let mut qc = qcache_p.lock().unwrap();
+                        if qc.len() > 40 { qc.clear(); }
+                        qc.insert(ckey_p, snapshot.clone());
+                    }
+
+                    if snapshot.is_empty() {
+                        if left == 0 {
+                            let ui_e = ui_p.clone();
+                            let sg_e = sg_p.clone();
+                            let q_e = qs_p.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if sg_e.load(Ordering::SeqCst) != my_gen { return; }
+                                if let Some(ui) = ui_e.upgrade() {
+                                    ui.set_status_message(SharedString::from(format!("No results found for '{}'", q_e)));
+                                }
+                            });
+                        }
+                        return;
+                    }
+
+                    *sc_p.lock().unwrap() = snapshot.clone();
                     let covers: Vec<(String, String)> = snapshot
                         .iter()
                         .filter_map(|i| i.cover_url.clone().map(|u| (i.id.clone(), u)))
@@ -3556,13 +3877,12 @@ fn run_mobile_app() -> anyhow::Result<()> {
                     let _ = slint::invoke_from_event_loop(move || {
                         if sg_u.load(Ordering::SeqCst) != my_gen { return; }
                         if let Some(ui) = ui_u.upgrade() {
-                            let active_list = ui.get_active_library_list().to_string();
                             let g = db_u.lock().unwrap();
                             let cov_guard = mcov_u.lock().unwrap();
                             let out: Vec<UiMediaItem> = snapshot
                                 .iter()
                                 .map(|i| {
-                                    let saved = g.is_in_list(&active_list, &i.id, &i.title, i.media_type.as_str());
+                                    let saved = g.is_in_any_list(&i.id, &i.title, i.media_type.as_str());
                                     let img = cov_guard.get(&i.id).and_then(|b| bytes_to_slint_image(b, 180, 260));
                                     to_mobile_media(i, g.resolve_media_status(i), saved, img)
                                 })
@@ -3573,70 +3893,7 @@ fn run_mobile_app() -> anyhow::Result<()> {
                         }
                     });
 
-                    // Kick off cover downloads for ALL discovered items (no .take(24) cap!) off UI thread!
-                    let pending_covs: Vec<(String, String)> = covers
-                        .into_iter()
-                        .filter(|(item_id, _)| {
-                            !mcov_p.lock().unwrap().contains_key(item_id)
-                                && cstart_p.lock().unwrap().insert(item_id.clone())
-                        })
-                        .collect();
-                    if !pending_covs.is_empty() {
-                        let q_arc = Arc::new(pending_covs);
-                        let cur = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                        for _ in 0..6 {
-                            let q_c = q_arc.clone();
-                            let cur_c = cur.clone();
-                            let ext_i = ext_p.clone();
-                            let ui_i = ui_p.clone();
-                            let mcov_i = mcov_p.clone();
-                            let sg_i = sg_p.clone();
-                            rt_img.spawn(async move {
-                                loop {
-                                    if sg_i.load(Ordering::SeqCst) != my_gen { break; }
-                                    let idx = cur_c.fetch_add(1, Ordering::SeqCst);
-                                    if idx >= q_c.len() { break; }
-                                    let (item_id, curl) = &q_c[idx];
-                                    let Some(bytes) = ext_i.fetch_image_bytes_cached(curl).await else { continue; };
-                                    if sg_i.load(Ordering::SeqCst) != my_gen { break; }
-                                    mcov_i.lock().unwrap().insert(item_id.clone(), bytes.clone());
-                                    let dec = tokio::task::spawn_blocking(move || -> Option<(u32, u32, Vec<u8>)> {
-                                        let img = image::load_from_memory(&bytes).ok()?;
-                                        let rgba = img.resize(180, 260, FilterType::Triangle).to_rgba8();
-                                        let (w, h) = rgba.dimensions();
-                                        Some((w, h, rgba.into_raw()))
-                                    }).await.ok().flatten();
-                                    if let Some((w, h, raw)) = dec {
-                                        let target_id = item_id.clone();
-                                        let ui_u = ui_i.clone();
-                                        let sg_u = sg_i.clone();
-                                        let _ = slint::invoke_from_event_loop(move || {
-                                            if sg_u.load(Ordering::SeqCst) != my_gen { return; }
-                                            if let Some(ui) = ui_u.upgrade() {
-                                                let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
-                                                buf.make_mut_bytes().copy_from_slice(&raw);
-                                                let img = Image::from_rgba8(buf);
-                                                let m = ui.get_search_results();
-                                                for r in 0..m.row_count() {
-                                                    if let Some(mut it) = m.row_data(r) {
-                                                        if it.id.as_str() == target_id {
-                                                            it.cover = img.clone();
-                                                            it.has_cover = true;
-                                                            m.set_row_data(r, it.clone());
-                                                            if ui.get_has_selected_item() && ui.get_selected_item().id.as_str() == target_id {
-                                                                ui.set_selected_item(it);
-                                                            }
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        });
-                                    }
-                                }
-                            });
-                        }
-                    }
+                    spawn_discover_covers(covers, my_gen, cstart_p, mcov_p, ext_p, ui_p, sg_p, &rt_img);
                 });
             }
         });
@@ -3654,20 +3911,23 @@ fn run_mobile_app() -> anyhow::Result<()> {
             let item_opt = sc.lock().unwrap().iter().find(|i| i.id == id_s).cloned();
             let Some(item) = item_opt else { return; };
             let need_steam_desc = item.tracker_ids.steam.is_some()
-                && (item.description.is_empty() || item.description == "No description available.");
+                && (item.description.is_empty()
+                    || item.description == "No description available."
+                    || item.description.starts_with("Trending ")
+                    || item.description.starts_with("Featured ")
+                    || item.description.starts_with("Popular "));
             let steam_app_id = item.tracker_ids.steam;
 
             if let Some(ui) = ui_w.upgrade() {
-                let active_list = ui.get_active_library_list().to_string();
                 let g = db_c.lock().unwrap();
                 let st = g.resolve_media_status(&item);
-                let saved = g.is_in_list(&active_list, &item.id, &item.title, item.media_type.as_str());
+                let saved = g.is_in_any_list(&item.id, &item.title, item.media_type.as_str());
                 let img = mcov.lock().unwrap().get(&item.id).and_then(|b| bytes_to_slint_image(b, 260, 380));
+                ui.set_list_picker_open(false);
                 ui.set_selected_item(to_mobile_media(&item, st, saved, img));
                 ui.set_has_selected_item(true);
             }
 
-            // Lazy-enrich Steam description/dev/year in ~300ms when tapping Info!
             if need_steam_desc {
                 if let Some(app_id) = steam_app_id {
                     let trk_bg = trk.clone();
@@ -3726,10 +3986,180 @@ fn run_mobile_app() -> anyhow::Result<()> {
                 if let Some(ui) = ui_w.upgrade() {
                     let st = db_c.lock().unwrap().resolve_media_status(&item);
                     let img = mcov.lock().unwrap().get(&item.id).and_then(|b| bytes_to_slint_image(b, 260, 380));
+                    ui.set_list_picker_open(false);
                     ui.set_selected_item(to_mobile_media(&item, st, true, img));
                     ui.set_has_selected_item(true);
                 }
             }
+        });
+    }
+
+    // Open Add-to-List Picker Modal (asks WHICH list to save into!)
+    {
+        let ui_w = ui.as_weak();
+        let db_c = db.clone();
+        let sc = search_cache.clone();
+        let lc = library_cache.clone();
+        ui.on_open_list_picker(move |id| {
+            let item = sc.lock().unwrap().iter().find(|i| i.id == id.as_str()).cloned()
+                .or_else(|| lc.lock().unwrap().iter().find(|i| i.id == id.as_str()).cloned());
+            let Some(it) = item else { return; };
+            if let Some(ui) = ui_w.upgrade() {
+                let g = db_c.lock().unwrap();
+                ui.set_list_picker_item_id(SharedString::from(it.id.clone()));
+                ui.set_list_picker_item_title(SharedString::from(it.title.clone()));
+                ui.set_list_picker_new_name(SharedString::from(""));
+                refresh_picker_choices_for_item(&ui, &g, &it);
+                ui.set_list_picker_open(true);
+            }
+        });
+    }
+
+    // Toggle item inside a specific chosen list from the Picker Modal!
+    {
+        let ui_w = ui.as_weak();
+        let db_c = db.clone();
+        let sc = search_cache.clone();
+        let lc = library_cache.clone();
+        ui.on_toggle_item_in_list(move |id, list| {
+            let item = sc.lock().unwrap().iter().find(|i| i.id == id.as_str()).cloned()
+                .or_else(|| lc.lock().unwrap().iter().find(|i| i.id == id.as_str()).cloned());
+            let Some(mut it) = item else { return; };
+            let list_s = list.to_string();
+            let (was_in, now_any) = {
+                let g = db_c.lock().unwrap();
+                let already = g.is_in_list(&list_s, &it.id, &it.title, it.media_type.as_str());
+                if already {
+                    let _ = g.remove_matching_from_list(&list_s, &it.id, &it.title, it.media_type.as_str());
+                } else {
+                    it.is_favorite = true;
+                    let _ = g.add_to_list(&list_s, &it);
+                }
+                let any = g.is_in_any_list(&it.id, &it.title, it.media_type.as_str());
+                if let Some(ui) = ui_w.upgrade() {
+                    refresh_picker_choices_for_item(&ui, &g, &it);
+                }
+                (already, any)
+            };
+            if let Some(ui) = ui_w.upgrade() {
+                let m = ui.get_search_results();
+                for r in 0..m.row_count() {
+                    if let Some(mut row) = m.row_data(r) {
+                        if row.id == id {
+                            row.is_saved = now_any;
+                            m.set_row_data(r, row);
+                            break;
+                        }
+                    }
+                }
+                if ui.get_has_selected_item() && ui.get_selected_item().id == id {
+                    let mut sel = ui.get_selected_item();
+                    sel.is_saved = now_any;
+                    ui.set_selected_item(sel);
+                }
+                if ui.get_active_library_list().as_str() == list_s {
+                    ui.invoke_select_library_list(SharedString::from(list_s.clone()));
+                }
+                ui.set_status_message(SharedString::from(if was_in {
+                    format!("Removed '{}' from {}", it.title, list_s)
+                } else {
+                    format!("Added '{}' to {}", it.title, list_s)
+                }));
+            }
+        });
+    }
+
+    // Create a brand-new list & immediately add the picked item to it!
+    {
+        let ui_w = ui.as_weak();
+        let db_c = db.clone();
+        let sc = search_cache.clone();
+        let lc = library_cache.clone();
+        ui.on_create_list_and_add(move |name, id| {
+            let clean = name.trim().to_string();
+            if clean.is_empty() { return; }
+            android_bridge::hide_soft_keyboard();
+            let item = sc.lock().unwrap().iter().find(|i| i.id == id.as_str()).cloned()
+                .or_else(|| lc.lock().unwrap().iter().find(|i| i.id == id.as_str()).cloned());
+            {
+                let g = db_c.lock().unwrap();
+                let _ = g.create_list(&clean);
+                if let Some(mut it) = item.clone() {
+                    it.is_favorite = true;
+                    let _ = g.add_to_list(&clean, &it);
+                }
+                if let Some(ui) = ui_w.upgrade() {
+                    if let Ok(lists) = g.get_lists() {
+                        ui.set_custom_lists(ModelRc::new(VecModel::from(lists.into_iter().map(SharedString::from).collect::<Vec<_>>())));
+                    }
+                    if let Some(ref it) = item {
+                        refresh_picker_choices_for_item(&ui, &g, it);
+                    }
+                    ui.set_list_picker_new_name(SharedString::from(""));
+                }
+            }
+            if let Some(ui) = ui_w.upgrade() {
+                let m = ui.get_search_results();
+                for r in 0..m.row_count() {
+                    if let Some(mut row) = m.row_data(r) {
+                        if row.id == id {
+                            row.is_saved = true;
+                            m.set_row_data(r, row);
+                            break;
+                        }
+                    }
+                }
+                if ui.get_has_selected_item() && ui.get_selected_item().id == id {
+                    let mut sel = ui.get_selected_item();
+                    sel.is_saved = true;
+                    ui.set_selected_item(sel);
+                }
+                ui.set_status_message(SharedString::from(format!("Created '{}' and added item!", clean)));
+            }
+        });
+    }
+
+    // Live Hold-to-Drag Reordering in My Lists (updates VecModel IN-PLACE so TouchArea never drops finger!)
+    {
+        let ui_w = ui.as_weak();
+        let db_c = db.clone();
+        let lc = library_cache.clone();
+        ui.on_drag_list_item_move(move |origin_i, current_i, dy_px| {
+            let Some(ui) = ui_w.upgrade() else { return; };
+            let m = ui.get_library_items();
+            let count = m.row_count();
+            if count < 2 || origin_i < 0 || current_i < 0 { return; }
+            let delta = (dy_px / 100.0).round() as i32;
+            let target_i = (origin_i + delta).clamp(0, (count - 1) as i32);
+            if target_i == current_i { return; }
+
+            let from = current_i as usize;
+            let to = target_i as usize;
+            if from >= count || to >= count { return; }
+
+            {
+                let mut g = lc.lock().unwrap();
+                if from < g.len() && to < g.len() {
+                    let moved = g.remove(from);
+                    g.insert(to, moved);
+                }
+            }
+
+            let mut rows: Vec<UiMediaItem> = (0..count).filter_map(|r| m.row_data(r)).collect();
+            if rows.len() == count {
+                let moved = rows.remove(from);
+                rows.insert(to, moved);
+                for (r, mut item) in rows.into_iter().enumerate() {
+                    item.rank = (r + 1) as i32;
+                    m.set_row_data(r, item);
+                }
+            }
+
+            ui.set_list_drag_current(target_i);
+            ui.set_status_message(SharedString::from(format!("Moved to #{}", target_i + 1)));
+
+            let list_name = ui.get_active_library_list().to_string();
+            let _ = db_c.lock().unwrap().reorder_list_item(&list_name, from, to);
         });
     }
 
@@ -3807,6 +4237,7 @@ fn run_mobile_app() -> anyhow::Result<()> {
         ui.on_create_list(move |name| {
             let clean = name.trim().to_string();
             if clean.is_empty() { return; }
+            android_bridge::hide_soft_keyboard();
             let g = db_c.lock().unwrap();
             let _ = g.create_list(&clean);
             if let Some(ui) = ui_w.upgrade() {
@@ -3864,6 +4295,7 @@ fn run_mobile_app() -> anyhow::Result<()> {
             let list_s = list.to_string();
             let (items, out, covers) = {
                 let g = db_c.lock().unwrap();
+                let _ = g.ensure_list_positions(&list_s);
                 let items = g.list_items_in(&list_s).unwrap_or_default();
                 let cov_guard = mcov.lock().unwrap();
                 let covers: Vec<(String, String)> = items
@@ -3872,30 +4304,23 @@ fn run_mobile_app() -> anyhow::Result<()> {
                     .collect();
                 let out: Vec<UiMediaItem> = items
                     .iter()
-                    .map(|i| {
+                    .enumerate()
+                    .map(|(idx, i)| {
                         let img = cov_guard.get(&i.id).and_then(|b| bytes_to_slint_image(b, 180, 260));
-                        to_mobile_media(i, g.resolve_media_status(i), true, img)
+                        let mut m = to_mobile_media(i, g.resolve_media_status(i), true, img);
+                        m.rank = (idx + 1) as i32;
+                        m
                     })
                     .collect();
                 (items, out, covers)
             };
             *lc.lock().unwrap() = items;
             if let Some(ui) = ui_w.upgrade() {
+                ui.set_list_drag_active(false);
+                ui.set_list_hold_pending(false);
                 ui.set_library_items(ModelRc::new(VecModel::from(out)));
-                // Also sync `is_saved` badges in Discover for the newly selected list!
-                let g = db_c.lock().unwrap();
-                let m = ui.get_search_results();
-                for r in 0..m.row_count() {
-                    if let Some(mut it) = m.row_data(r) {
-                        let saved = g.is_in_list(&list_s, it.id.as_str(), it.title.as_str(), it.media_type.as_str());
-                        if it.is_saved != saved {
-                            it.is_saved = saved;
-                            m.set_row_data(r, it);
-                        }
-                    }
-                }
             }
-            // Ordered 6-worker pool: loads ALL saved list covers (no .take(30) limit!) off UI thread!
+
             let pending_lib_covs: Vec<(String, String)> = covers
                 .into_iter()
                 .filter(|(item_id, _)| !mcov.lock().unwrap().contains_key(item_id))
@@ -3985,12 +4410,12 @@ fn run_mobile_app() -> anyhow::Result<()> {
         let ui_w = ui.as_weak();
         let db_c = db.clone();
         ui.on_remove_from_list(move |id, list| {
-            // FIXED argument order: remove_from_list(list_name, media_id)!
             let _ = db_c.lock().unwrap().remove_from_list(list.as_str(), id.as_str());
             if let Some(ui) = ui_w.upgrade() {
                 if ui.get_has_selected_item() && ui.get_selected_item().id == id {
                     let mut sel = ui.get_selected_item();
-                    sel.is_saved = false;
+                    let still_any = db_c.lock().unwrap().is_in_any_list(sel.id.as_str(), sel.title.as_str(), sel.media_type.as_str());
+                    sel.is_saved = still_any;
                     ui.set_selected_item(sel);
                     if ui.get_search_subtab() == 1 {
                         ui.set_has_selected_item(false);
@@ -4000,7 +4425,8 @@ fn run_mobile_app() -> anyhow::Result<()> {
                 for r in 0..m.row_count() {
                     if let Some(mut it) = m.row_data(r) {
                         if it.id == id {
-                            it.is_saved = false;
+                            let still_any = db_c.lock().unwrap().is_in_any_list(it.id.as_str(), it.title.as_str(), it.media_type.as_str());
+                            it.is_saved = still_any;
                             m.set_row_data(r, it);
                             break;
                         }
@@ -4140,6 +4566,7 @@ fn run_mobile_app() -> anyhow::Result<()> {
     let init_src = ui.get_selected_manga_source();
     ui.invoke_search_manga(SharedString::from(""), init_src);
     ui.invoke_select_library_list(SharedString::from("Favorites"));
+    ui.invoke_load_discover_recommendations(SharedString::from("All"));
 
     ui.run()?;
     Ok(())
