@@ -23,7 +23,7 @@ android {
         applicationId = "com.omnimedia.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 13
+        versionCode = 14
         versionName = "2.0.0"
 
         // Universal APK supporting both modern 64-bit (arm64-v8a) and 32-bit (armeabi-v7a) Android devices
@@ -108,6 +108,7 @@ dependencies {
 
     // Embedded Media3 1.8.0 Audio Engine + MediaSessionService (Spotify-style Dropdown Bar + Lossless FFmpeg Audio)
     implementation("androidx.media3:media3-exoplayer:$media3Version")
+    implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
     implementation("androidx.media3:media3-session:$media3Version")
     implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
     implementation("androidx.media3:media3-common:$media3Version")

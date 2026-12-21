@@ -927,7 +927,7 @@ fn parse_spotify_track(t: &Value) -> Option<MusicTrack> {
     let dur_ms = t["duration_ms"].as_u64().unwrap_or(0);
     let uri = t["uri"].as_str().map(String::from).unwrap_or_else(|| format!("spotify:track:{}", id));
     let preview = t["preview_url"].as_str().map(String::from);
-    let cover = t["album"]["images"].as_array().and_then(|imgs| imgs.last().or_else(|| imgs.first())).and_then(|i| i["url"].as_str()).map(String::from);
+    let cover = t["album"]["images"].as_array().and_then(|imgs| imgs.iter().min_by_key(|i| (i["width"].as_i64().unwrap_or(300) - 240).abs()).or_else(|| imgs.first())).and_then(|i| i["url"].as_str()).map(String::from);
     Some(MusicTrack {
         id,
         title,

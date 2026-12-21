@@ -431,18 +431,29 @@ fn run_mobile_app() -> anyhow::Result<()> {
         let my_gen = cover_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let dl_stems = MusicManager::collect_downloaded_stems(&android_bridge::downloads_dir());
         let cov_guard = cover_cache.lock().unwrap();
-        let mut to_fetch: Vec<(String, String)> = Vec::new();
+
+        // Deduplicate cover URLs while preserving exact top-to-bottom display order!
+        let mut unique_urls: Vec<String> = Vec::new();
+        let mut url_to_tids: HashMap<String, Vec<String>> = HashMap::new();
 
         let out: Vec<UiMusicTrack> = tracks
             .iter()
             .map(|t| {
                 let is_dl = t.provider == "Downloaded"
                     || dl_stems.contains(&MusicManager::sanitized_song_stem(&t.artist, &t.title).to_lowercase());
-                let cached_img = t.cover_url.as_ref().and_then(|u| cov_guard.get(u)).and_then(|b| bytes_to_slint_image(b, 120, 120));
+                let cached_img = t
+                    .cover_url
+                    .as_ref()
+                    .and_then(|u| cov_guard.get(u))
+                    .and_then(|b| bytes_to_slint_image(b, 120, 120));
                 let has_cover = cached_img.is_some();
                 if !has_cover {
                     if let Some(u) = t.cover_url.as_ref().filter(|u| u.starts_with("http")) {
-                        to_fetch.push((t.id.clone(), u.clone()));
+                        let entry = url_to_tids.entry(u.clone()).or_insert_with(|| {
+                            unique_urls.push(u.clone());
+                            Vec::new()
+                        });
+                        entry.push(t.id.clone());
                     }
                 }
                 UiMusicTrack {
@@ -465,39 +476,76 @@ fn run_mobile_app() -> anyhow::Result<()> {
         ui.set_music_active_view(SharedString::from(view));
         ui.set_music_tracks(ModelRc::new(VecModel::from(out)));
 
+        if unique_urls.is_empty() {
+            return;
+        }
+
+        // Bounded 10-worker ordered pool: loads ALL covers (no 45-track limit!), decodes off UI thread!
+        let queue: Arc<Vec<(String, Vec<String>)>> = Arc::new(
+            unique_urls
+                .into_iter()
+                .filter_map(|u| url_to_tids.remove(&u).map(|tids| (u, tids)))
+                .collect(),
+        );
+        let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ui_w = ui.as_weak();
-        for (tid, curl) in to_fetch.into_iter().take(45) {
+
+        for _ in 0..10 {
+            let q_c = queue.clone();
+            let cur_c = cursor.clone();
             let ext_c = ext_mgr.clone();
             let cov_c = cover_cache.clone();
             let ui_c = ui_w.clone();
             let cg = cover_gen.clone();
             rt.spawn(async move {
-                if cg.load(Ordering::SeqCst) != my_gen { return; }
-                if let Some(bytes) = ext_c.fetch_image_bytes_cached(&curl).await {
-                    if cg.load(Ordering::SeqCst) != my_gen { return; }
-                    cov_c.lock().unwrap().insert(curl, bytes.clone());
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if cg.load(Ordering::SeqCst) != my_gen { return; }
-                        if let Some(ui) = ui_c.upgrade() {
-                            if let Some(img) = bytes_to_slint_image(&bytes, 120, 120) {
+                loop {
+                    if cg.load(Ordering::SeqCst) != my_gen { break; }
+                    let idx = cur_c.fetch_add(1, Ordering::SeqCst);
+                    if idx >= q_c.len() { break; }
+                    let (curl, tids) = &q_c[idx];
+                    let Some(bytes) = ext_c.fetch_image_bytes_cached(curl).await else { continue; };
+                    if cg.load(Ordering::SeqCst) != my_gen { break; }
+                    {
+                        let mut g = cov_c.lock().unwrap();
+                        if g.len() > 800 { g.clear(); }
+                        g.insert(curl.clone(), bytes.clone());
+                    }
+                    // Decode & resize off the UI main thread -> buttery-smooth 60 FPS scrolling!
+                    let dec = tokio::task::spawn_blocking(move || -> Option<(u32, u32, Vec<u8>)> {
+                        let img = image::load_from_memory(&bytes).ok()?;
+                        let rgba = img.resize(120, 120, FilterType::Triangle).to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        Some((w, h, rgba.into_raw()))
+                    }).await.ok().flatten();
+
+                    if let Some((w, h, raw)) = dec {
+                        let tid_set: HashSet<String> = tids.iter().cloned().collect();
+                        let ui_u = ui_c.clone();
+                        let cg_u = cg.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if cg_u.load(Ordering::SeqCst) != my_gen { return; }
+                            if let Some(ui) = ui_u.upgrade() {
+                                let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+                                buf.make_mut_bytes().copy_from_slice(&raw);
+                                let img = Image::from_rgba8(buf);
                                 let m = ui.get_music_tracks();
                                 for r in 0..m.row_count() {
                                     if let Some(mut it) = m.row_data(r) {
-                                        if it.id.as_str() == tid {
+                                        if tid_set.contains(it.id.as_str()) {
                                             it.cover = img.clone();
                                             it.has_cover = true;
                                             m.set_row_data(r, it);
-                                            break;
                                         }
                                     }
                                 }
-                                if ui.get_active_music_track_id().as_str() == tid {
+                                let active_id = ui.get_active_music_track_id();
+                                if tid_set.contains(active_id.as_str()) {
                                     ui.set_current_audio_cover(img);
                                     ui.set_has_current_audio_cover(true);
                                 }
                             }
-                        }
-                    });
+                        });
+                    }
                 }
             });
         }
@@ -2972,13 +3020,19 @@ fn run_mobile_app() -> anyhow::Result<()> {
     {
         let ui_w = ui.as_weak();
         let mtc = music_tracks.clone();
+        let mcov = music_cover_cache.clone();
+        let ext_cov = ext_mgr.clone();
+        let mgen = music_cover_gen.clone();
+        let rt_cov = rt.clone();
         ui.on_filter_local_music(move |q| {
             let ql = q.trim().to_lowercase();
             let all = mtc.lock().unwrap().clone();
             let filtered: Vec<MusicTrack> = if ql.is_empty() { all } else {
                 all.into_iter().filter(|t| t.title.to_lowercase().contains(&ql) || t.artist.to_lowercase().contains(&ql)).collect()
             };
-            if let Some(ui) = ui_w.upgrade() { set_tracks_ui(&ui, &filtered, "Filtered"); }
+            if let Some(ui) = ui_w.upgrade() {
+                set_tracks_ui_covers(&ui, &filtered, "Filtered", &mcov, &ext_cov, &rt_cov, &mgen);
+            }
         });
     }
 
