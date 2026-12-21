@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Android / Gradle build artifacts & local SDK paths
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/jniLibs/
+
+# Release signing secrets (NEVER commit these to GitHub!)
+android/keystore.properties
+*.jks
+*.keystore
+
+# IDE / OS junk
+.idea/
+.vscode/
+*.iml
+.DS_Store

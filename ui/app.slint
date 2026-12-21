@@ -1,0 +1,2363 @@
+import { Button, LineEdit, ListView, VerticalBox, HorizontalBox, ScrollView, ComboBox, Slider, Palette } from "std-widgets.slint";
+
+export struct UiMediaItem {
+    id: string,
+    title: string,
+    creator: string,
+    description: string,
+    media_type: string,
+    year: string,
+    rating: string,
+    source: string,
+    external_url: string,
+    cover: image,
+    has_cover: bool,
+    is_favorite: bool,
+    user_status: string,
+    status_verb: string,
+}
+
+export struct UiExtension {
+    pkg: string,
+    name: string,
+    lang: string,
+    version: string,
+    installed: bool,
+    apk_url: string,
+}
+
+export struct UiSourceEntry {
+    id: string,
+    title: string,
+    author: string,
+    description: string,
+    source: string,
+    cover: image,
+    has_cover: bool,
+    status_badge: string,
+}
+
+export struct UiChapter {
+    id: string,
+    title: string,
+    chapter_num: string,
+    lang: string,
+    is_read: bool,
+}
+
+export struct UiVideoEpisode {
+    id: string,
+    label: string,
+    released: string,
+    progress_text: string,
+    is_watched: bool,
+}
+
+export struct UiReaderPage {
+    index: int,
+    loaded: bool,
+    aspect_ratio: float,
+    img: image,
+}
+
+export struct UiVideoAddon {
+    manifest_url: string,
+    name: string,
+    description: string,
+}
+
+export struct UiVideoStream {
+    header: string,
+    filename: string,
+    details: string,
+    url: string,
+    is_last_used: bool,
+}
+
+export struct UiTrackOption {
+    id: int,
+    label: string,
+    selected: bool,
+}
+
+export struct UiWatchHistory {
+    media_key: string,
+    media_type: string,
+    title: string,
+    episode_label: string,
+    stream_url: string,
+    time_text: string,
+    progress_ratio: float,
+    is_watched: bool,
+}
+
+export struct UiMusicTrack {
+    id: string,
+    title: string,
+    artist: string,
+    album: string,
+    duration_str: string,
+    quality_badge: string,
+    provider: string,
+    uri_or_path: string,
+    is_downloaded: bool,
+}
+
+export struct UiMusicPlaylist {
+    id: string,
+    name: string,
+    track_count: string,
+    kind: string,
+}
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    in property <color> accent;
+    in property <color> card-bg;
+    in property <color> text-primary;
+    in property <color> text-muted;
+    callback clicked();
+
+    height: 40px;
+    border-radius: 8px;
+    background: root.active ? root.card-bg : (ta.has-hover ? root.card-bg.transparentize(0.45) : transparent);
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    if root.active : Rectangle {
+        x: 0px;
+        y: 8px;
+        width: 4px;
+        height: 24px;
+        border-radius: 2px;
+        background: root.accent;
+    }
+
+    Text {
+        x: 14px;
+        text: root.label;
+        color: root.active ? root.text-primary : root.text-muted;
+        font-size: 13px;
+        font-weight: root.active ? 700 : 500;
+        vertical-alignment: center;
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "OmniMedia v1.9 — Lightweight Linux Media Hub";
+    icon: root.app-icon;
+    preferred-width: 1360px;
+    preferred-height: 860px;
+    background: root.bg-main;
+
+    in property <image> app-icon;
+
+    // Switches Slint's built-in widget palette cleanly between Dark and Light (fixes Nordic Light!)
+    public function apply-color-scheme(is-light: bool) {
+        Palette.color-scheme = is-light ? ColorScheme.light : ColorScheme.dark;
+    }
+
+    // Theme palette
+    in-out property <string> current-theme: "Midnight Blue";
+    in-out property <color> bg-main: #0d1017;
+    in-out property <color> bg-sidebar: #141822;
+    in-out property <color> bg-card: #171c28;
+    in-out property <color> border-card: #242b3d;
+    in-out property <color> accent-color: #60a5fa;
+    in-out property <color> text-primary: #f8fafc;
+    in-out property <color> text-muted: #94a3b8;
+
+    // Navigation: 0=Search, 1=Library, 2=Player, 3=Movies & Shows, 4=Settings, 6=Manga, 7=Music
+    in-out property <int> active-tab: 3;
+    // Movies & Shows subtabs: 0=Browse & Streams, 1=Continue Watching
+    in-out property <int> movies-subtab: 0;
+    // Manga subtabs: 0=Browse & Reader, 1=My Manga Library, 2=Installed Exts, 3=Manga Repos
+    in-out property <int> manga-subtab: 0;
+    // Music subtabs: 0=Spotify, 1=Apple Music, 2=Local Lossless
+    in-out property <int> music-subtab: 0;
+    in-out property <string> status-message: "Starting built-in APK runtime...";
+
+    // Search state
+    in-out property <string> search-query: "";
+    in property <[UiMediaItem]> search-results: [];
+    in-out property <bool> has-selected-search: false;
+    in-out property <UiMediaItem> selected-search-item;
+
+    // Custom Lists & Library state
+    in-out property <[string]> custom-lists: ["Favorites", "Watchlist", "Playing Now", "Manga to Read"];
+    in-out property <string> target-save-list: "Favorites";
+    in-out property <string> active-library-list: "Favorites";
+    in-out property <string> new-list-name: "";
+    in property <[UiMediaItem]> library-items: [];
+    in-out property <bool> has-selected-lib: false;
+    in-out property <UiMediaItem> selected-lib-item;
+
+    // In-Window Player state
+    in-out property <string> current-media-path: "";
+    in-out property <string> current-media-title: "No media loaded";
+    in-out property <bool> is-playing: false;
+    in-out property <float> volume: 85.0;
+    in-out property <float> playback-pos: 0.0;
+    in-out property <float> playback-duration: 100.0;
+    in-out property <string> time-display: "00:00 / 00:00";
+    in-out property <bool> has-video-frame: false;
+    in-out property <image> video-frame;
+    in-out property <int> fit-mode: 0;
+    in-out property <bool> is-fullscreen: false;
+    in-out property <bool> is-muted: false;
+    in-out property <float> playback-speed: 1.0;
+    in-out property <bool> has-next-episode: false;
+    in-out property <bool> is-buffering: false;
+    in-out property <string> resolution-badge: "";
+    in-out property <string> active-episode-label: "";
+    in property <[UiWatchHistory]> watch-history: [];
+    in-out property <int> buffer-percent: 0;
+    in-out property <bool> show-player-hud: true;
+    in-out property <int> track-drawer-mode: 0; // 0=Closed, 1=Audio Tracks, 2=Subtitles
+    in-out property <string> active-audio-track: "🔊 Audio";
+    in-out property <string> active-sub-track: "💬 Subtitles: Off";
+    in property <[UiTrackOption]> audio-tracks: [];
+    in property <[UiTrackOption]> sub-tracks: [];
+
+    // Manga Extensions, Ext. Library & Manhwa-Ready Reader state
+    in-out property <string> repo-url-input: "https://github.com/keiyoushi/extensions/raw/repo/index.pb";
+    in-out property <string> repo-filter: "";
+    in-out property <string> suwayomi-url: "http://127.0.0.1:4567";
+    in-out property <int> max-video-height: 0; // 0=Native, 1440, 1080, 720, 480
+    in-out property <bool> proxy-enabled: false;
+    in-out property <string> proxy-url: "";
+    in-out property <string> cache-size-text: "0.0 MB";
+    in-out property <bool> chapters-ascending: false;
+    in-out property <bool> chapters-unread-only: false;
+    in property <[UiExtension]> available-extensions: [];
+    in property <[UiExtension]> installed-extensions: [];
+    in-out property <[string]> installed-ext-names: ["(Install a Manga extension first)"];
+    in-out property <string> selected-ext-name: "(Install a Manga extension first)";
+
+    in-out property <string> source-search-query: "";
+    in property <[UiSourceEntry]> source-results: [];
+    in property <[UiSourceEntry]> ext-library-items: [];
+    in property <[UiChapter]> source-chapters: [];
+    in-out property <string> active-manga-title: "";
+
+    in-out property <bool> reader-open: false;
+    in-out property <bool> reader-vertical-mode: true;
+    in-out property <length> reader-page-width: 840px;
+    in property <[UiReaderPage]> reader-strip-pages: [];
+    in-out property <image> reader-page-image;
+    in-out property <int> reader-page-index: 0;
+    in-out property <int> reader-page-total: 0;
+    in-out property <length> reader-scroll-y: 0px;
+
+    // Video Addons (Stremio Protocol) state
+    in-out property <string> video-addon-url-input: "https://v3-cinemeta.strem.io/manifest.json";
+    in-out property <string> video-search-query: "";
+    in property <[UiVideoAddon]> installed-video-addons: [];
+    in property <[UiSourceEntry]> video-search-results: [];
+    in-out property <[string]> video-seasons: [];
+    in-out property <string> selected-video-season: "Season 1";
+    in property <[UiVideoEpisode]> video-episodes: [];
+    in property <[UiVideoStream]> video-streams: [];
+    in-out property <string> active-video-media-type: "movie";
+    in-out property <string> active-episode-id: "";
+    in-out property <string> active-video-title: "";
+
+    // Music Hub State (Spotify, Apple Music & Local Lossless)
+    in-out property <string> spotify-client-id: "";
+    in-out property <string> spotify-token-input: "";
+    in-out property <bool> spotify-connected: false;
+    in-out property <string> spotify-user-label: "Not logged in";
+    in-out property <string> spotify-redirect-uri: "http://127.0.0.1:8888/callback";
+    in-out property <[string]> spotify-device-names: ["🌐 In-App Web Stream (No App Needed)"];
+    in-out property <string> selected-spotify-device: "🌐 In-App Web Stream (No App Needed)";
+    in-out property <[string]> web-audio-qualities: ["Lossless / Max", "High (320k)", "Normal (160k)", "Low (96k)"];
+    in-out property <string> selected-web-audio-quality: "Lossless / Max";
+    in-out property <string> audio-codec-badge: "";
+
+    in-out property <string> apple-dev-token: "";
+    in-out property <string> apple-user-token: "";
+    in-out property <string> apple-storefront: "de";
+    in-out property <bool> apple-connected: false;
+
+    in-out property <string> new-local-playlist-name: "";
+    in-out property <[string]> local-playlist-names: ["(Create a Local Playlist first)"];
+    in-out property <string> target-local-playlist: "(Create a Local Playlist first)";
+    in-out property <string> music-search-query: "";
+    in-out property <string> music-active-view: "Library";
+    in-out property <string> active-music-track-id: "";
+    in-out property <string> music-download-dir: "";
+    in property <[UiMusicPlaylist]> music-playlists: [];
+    in property <[UiMusicTrack]> music-tracks: [];
+
+    // Callbacks
+    callback trigger-search(string, string);
+    callback select-search-item(string);
+    callback save-to-list(string, string);
+    callback open-official-page(string);
+    callback toggle-media-completion(string, string); // item_id, status_verb
+    callback create-list(string);
+    callback delete-list(string);
+    callback select-library-list(string);
+    callback select-lib-item(string);
+    callback remove-from-list(string, string);
+    callback find-in-sources(string);
+    callback export-playlist();
+    callback import-playlist();
+
+    callback browse-media-file();
+    callback play-media(string);
+    callback popout-native-mpv();
+    callback toggle-pause();
+    callback stop-media();
+    callback seek-media(float);
+    callback set-volume(float);
+    callback toggle-fullscreen();
+    callback player-go-back();
+    callback seek-relative(float);
+    callback select-audio-track(int);
+    callback select-sub-track(int);
+    callback cycle-playback-speed();
+    callback toggle-mute();
+    callback play-next-episode();
+    callback open-history-entry(string, string, string, string); // media_key, media_type, title, ep_label
+    callback remove-history-item(string);
+
+    callback fetch-repo(string);
+    callback filter-repo(string);
+    callback install-extension(string, string, string, string, string);
+    callback uninstall-extension(string);
+    callback browse-installed-ext(string);
+    callback refresh-sources();
+    callback search-sources(string, string);
+    callback save-to-ext-library(string);
+    callback remove-from-ext-library(string);
+    callback load-chapters(string, string);
+    callback open-chapter(string);
+    callback close-reader();
+    callback reader-prev-page();
+    callback reader-next-page();
+    callback reader-prev-chapter();
+    callback reader-next-chapter();
+    callback toggle-chapter-sort();
+    callback toggle-chapter-unread-filter();
+    callback mark-all-chapters-read();
+    callback resume-ext-manga(string, string); // manga_id, title
+
+    callback add-video-addon(string);
+    callback remove-video-addon(string);
+    callback search-video-addons(string);
+    callback load-video-streams(string, string);
+    callback select-video-season(string);
+    callback select-video-episode(string, string);
+    callback toggle-episode-watched(string, string); // ep_id, ep_label
+    callback play-video-stream(string, string);
+
+    callback apply-theme(string);
+    callback save-suwayomi-url(string);
+    callback set-max-video-height(int);
+    callback save-proxy-settings(bool, string);
+    callback clear-page-cache();
+    callback install-desktop-entry();
+    callback set-default-media-handler(string); // "video", "audio", "image", "all"
+    callback export-full-backup();
+    callback import-full-backup();
+
+    // Music Hub Callbacks
+    callback spotify-pkce-login(string);
+    callback spotify-token-login(string);
+    callback spotify-logout();
+    callback spotify-load-library();
+    callback spotify-refresh-devices();
+    callback spotify-search(string);
+    callback apple-connect(string, string, string);
+    callback apple-logout();
+    callback apple-load-library();
+    callback apple-search(string);
+    callback apple-open-web();
+    callback copy-redirect-uri();
+    callback set-web-audio-quality(string);
+    callback switch-music-subtab(int);
+    callback add-local-music-folder();
+    callback remove-local-music-item(string, string);
+    callback create-local-music-playlist(string);
+    callback add-track-to-local-playlist(string, string);
+    callback open-music-playlist(string, string, string);
+    callback play-music-track(string, string);
+    callback music-prev-track();
+    callback music-next-track();
+    callback filter-local-music(string);
+    callback download-music-track(string);
+    callback delete-downloaded-track(string);
+    callback open-music-download-folder();
+    callback change-music-download-folder();
+    callback refresh-downloaded-music();
+
+    // Auto-hide fullscreen HUD & mouse cursor after 3 seconds of mouse inactivity
+    hud-hide-timer := Timer {
+        interval: 3s;
+        running: root.is-fullscreen && root.show-player-hud && root.active-tab == 2 && root.track-drawer-mode == 0;
+        triggered => {
+            root.show-player-hud = false;
+        }
+    }
+
+    // Global Player Keyboard Shortcuts (Space / Enter = Pause, Left/Right = ±10s, Esc = Exit Fullscreen)
+    key-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if root.active-tab == 2 {
+                if event.text == " " || event.text == Key.Return {
+                    root.toggle-pause();
+                    return accept;
+                }
+                if event.text == Key.LeftArrow {
+                    root.seek-relative(-10.0);
+                    return accept;
+                }
+                if event.text == Key.RightArrow {
+                    root.seek-relative(10.0);
+                    return accept;
+                }
+                if event.text == Key.Escape && root.is-fullscreen {
+                    root.toggle-fullscreen();
+                    return accept;
+                }
+                if event.text == "f" || event.text == "F" {
+                    root.toggle-fullscreen();
+                    return accept;
+                }
+                if event.text == "m" || event.text == "M" {
+                    root.toggle-mute();
+                    return accept;
+                }
+                if event.text == Key.UpArrow {
+                    root.volume = min(130.0, root.volume + 5.0);
+                    root.set-volume(root.volume);
+                    return accept;
+                }
+                if event.text == Key.DownArrow {
+                    root.volume = max(0.0, root.volume - 5.0);
+                    root.set-volume(root.volume);
+                    return accept;
+                }
+            }
+            reject
+        }
+
+    HorizontalBox {
+        padding: 0px;
+        spacing: 0px;
+
+        // Sidebar (hidden in fullscreen!)
+        if !root.is-fullscreen : Rectangle {
+            width: 232px;
+            background: root.bg-sidebar;
+            border-width: 1px;
+            border-color: root.border-card;
+
+            VerticalBox {
+                padding: 16px;
+                spacing: 8px;
+                alignment: start;
+
+                VerticalBox {
+                    padding: 0px;
+                    spacing: 2px;
+                    alignment: start;
+                    Text {
+                        text: "OMNIMEDIA";
+                        color: root.accent-color;
+                        font-size: 21px;
+                        font-weight: 800;
+                        letter-spacing: 2px;
+                    }
+                    Text {
+                        text: "v1.9 • Lightweight Hub";
+                        color: root.text-muted;
+                        font-size: 10px;
+                    }
+                }
+
+                Rectangle { height: 1px; background: root.border-card; }
+                Rectangle { height: 4px; }
+
+                Text { text: "STREAM & READ"; color: root.text-muted; font-size: 10px; font-weight: 700; letter-spacing: 1.2px; }
+
+                NavItem { label: "🎬   Movies & Shows"; active: root.active-tab == 3; accent: root.accent-color; card-bg: root.bg-card; text-primary: root.text-primary; text-muted: root.text-muted; clicked => { root.active-tab = 3; } }
+                NavItem { label: "📖   Manga"; active: root.active-tab == 6; accent: root.accent-color; card-bg: root.bg-card; text-primary: root.text-primary; text-muted: root.text-muted; clicked => { root.active-tab = 6; } }
+                NavItem { label: "🎵   Music"; active: root.active-tab == 7; accent: root.accent-color; card-bg: root.bg-card; text-primary: root.text-primary; text-muted: root.text-muted; clicked => { root.active-tab = 7; } }
+
+                Rectangle { height: 4px; }
+                Text { text: "HUB & TOOLS"; color: root.text-muted; font-size: 10px; font-weight: 700; letter-spacing: 1.2px; }
+
+                NavItem { label: "🔍   Discover & Search"; active: root.active-tab == 0; accent: root.accent-color; card-bg: root.bg-card; text-primary: root.text-primary; text-muted: root.text-muted; clicked => { root.active-tab = 0; } }
+                NavItem { label: "📚   Library & Lists"; active: root.active-tab == 1; accent: root.accent-color; card-bg: root.bg-card; text-primary: root.text-primary; text-muted: root.text-muted; clicked => { root.active-tab = 1; } }
+                NavItem { label: "▶    Universal Player"; active: root.active-tab == 2; accent: root.accent-color; card-bg: root.bg-card; text-primary: root.text-primary; text-muted: root.text-muted; clicked => { root.active-tab = 2; } }
+
+                Rectangle { vertical-stretch: 1; }
+
+                if root.max-video-height > 0 || root.proxy-enabled : Rectangle {
+                    background: root.bg-card;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: root.border-card;
+                    height: 30px;
+                    Text {
+                        text: (root.max-video-height > 0 ? ("Cap: " + root.max-video-height + "p") : "") + (root.max-video-height > 0 && root.proxy-enabled ? " • " : "") + (root.proxy-enabled ? "🛡 Proxy ON" : "");
+                        color: root.accent-color;
+                        font-size: 10px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle { height: 1px; background: root.border-card; }
+                NavItem { label: "⚙   Settings & Backup"; active: root.active-tab == 4; accent: root.accent-color; card-bg: root.bg-card; text-primary: root.text-primary; text-muted: root.text-muted; clicked => { root.active-tab = 4; } }
+            }
+        }
+
+        // Main Content
+        VerticalBox {
+            padding: root.is-fullscreen ? 0px : 18px;
+            spacing: root.is-fullscreen ? 0px : 12px;
+
+            // =========================================================
+            // TAB 0: UNIFIED SEARCH
+            // =========================================================
+            if root.active-tab == 0 : VerticalBox {
+                spacing: 10px;
+                Text {
+                    text: "Unified Search (Steam • iTunes Movies • TVMaze • AniList • Deezer)";
+                    color: root.text-primary;
+                    font-size: 18px;
+                    font-weight: 700;
+                }
+                HorizontalBox {
+                    spacing: 8px;
+                    search-input := LineEdit {
+                        placeholder-text: "Search games, films, series, anime, or music...";
+                        text <=> root.search-query;
+                        accepted => { root.trigger-search(self.text, category-box.current-value); }
+                    }
+                    category-box := ComboBox {
+                        model: ["All", "Games", "Film/TV", "Anime", "Music"];
+                        current-value: "All";
+                        width: 120px;
+                    }
+                    Button { text: "Search"; primary: true; clicked => { root.trigger-search(search-input.text, category-box.current-value); } }
+                }
+
+                HorizontalBox {
+                    spacing: 8px;
+                    Text { text: "Save to List:"; color: root.text-muted; vertical-alignment: center; font-size: 12px; }
+                    ComboBox { model: root.custom-lists; current-value <=> root.target-save-list; width: 200px; }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+
+                HorizontalBox {
+                    spacing: 14px;
+                    vertical-stretch: 1;
+
+                    ListView {
+                        horizontal-stretch: 2;
+                        for item in root.search-results : Rectangle {
+                            height: 118px;
+                            background: root.bg-card;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: root.border-card;
+
+                            TouchArea { clicked => { root.select-search-item(item.id); } }
+
+                            HorizontalBox {
+                                padding: 10px;
+                                spacing: 12px;
+
+                                Rectangle {
+                                    width: 70px;
+                                    height: 94px;
+                                    background: root.bg-main;
+                                    border-radius: 6px;
+                                    clip: true;
+                                    if item.has_cover : Image { source: item.cover; width: 100%; height: 100%; image-fit: cover; }
+                                    if !item.has_cover : Text {
+                                        text: item.media_type;
+                                        color: root.text-muted;
+                                        font-size: 11px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                VerticalBox {
+                                    spacing: 3px;
+                                    horizontal-stretch: 1;
+                                    alignment: start;
+                                    HorizontalBox {
+                                        padding: 0px;
+                                        spacing: 8px;
+                                        Text { text: item.title; color: root.text-primary; font-size: 15px; font-weight: 700; overflow: elide; }
+                                        if item.user_status != "" : Rectangle {
+                                            background: root.border-card;
+                                            border-radius: 4px;
+                                            height: 20px;
+                                            width: 96px;
+                                            Text { text: item.user_status; color: root.accent-color; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                        }
+                                    }
+                                    Text {
+                                        text: item.media_type + " • " + item.creator + " • " + item.year + " • ★ " + item.rating + " • " + item.source;
+                                        color: root.accent-color;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                    }
+                                    Text { text: item.description; color: root.text-muted; font-size: 12px; wrap: word-wrap; overflow: elide; }
+                                }
+
+                                VerticalBox {
+                                    alignment: center;
+                                    spacing: 6px;
+                                    Button { text: "+ Save to List"; clicked => { root.save-to-list(item.id, root.target-save-list); } }
+                                    Button {
+                                        text: item.source == "Steam" ? "Open in Steam" : "Official Page ↗";
+                                        clicked => { root.open-official-page(item.id); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.has-selected-search : Rectangle {
+                        width: 315px;
+                        background: root.bg-sidebar;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: root.border-card;
+                        ScrollView {
+                            VerticalBox {
+                                padding: 14px;
+                                spacing: 10px;
+                                alignment: start;
+                                HorizontalBox {
+                                    alignment: space-between;
+                                    padding: 0px;
+                                    Text { text: "Details"; color: root.text-muted; font-size: 12px; vertical-alignment: center; }
+                                    Button { text: "✕"; width: 32px; clicked => { root.has-selected-search = false; } }
+                                }
+                                Rectangle {
+                                    height: 190px;
+                                    background: root.bg-main;
+                                    border-radius: 6px;
+                                    clip: true;
+                                    if root.selected-search-item.has_cover : Image {
+                                        source: root.selected-search-item.cover;
+                                        width: 100%;
+                                        height: 100%;
+                                        image-fit: contain;
+                                    }
+                                }
+                                Text { text: root.selected-search-item.title; color: root.text-primary; font-size: 16px; font-weight: 700; wrap: word-wrap; }
+                                Text { text: root.selected-search-item.media_type + " • " + root.selected-search-item.year + " • ★ " + root.selected-search-item.rating; color: root.accent-color; font-size: 12px; }
+                                Text { text: "Creator / Artist: " + root.selected-search-item.creator; color: root.text-primary; font-size: 12px; wrap: word-wrap; }
+                                Text { text: root.selected-search-item.description; color: root.text-muted; font-size: 12px; wrap: word-wrap; }
+                                Button { text: "+ Save to '" + root.target-save-list + "'"; primary: true; clicked => { root.save-to-list(root.selected-search-item.id, root.target-save-list); } }
+                                Button { text: root.selected-search-item.source == "Steam" ? "Open in Steam App ↗" : "Open Official Page ↗"; clicked => { root.open-official-page(root.selected-search-item.id); } }
+                                Button { text: "Find in Extensions"; clicked => { root.find-in-sources(root.selected-search-item.title); } }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // =========================================================
+            // TAB 1: CUSTOM LISTS & RICH LIBRARY
+            // =========================================================
+            if root.active-tab == 1 : VerticalBox {
+                spacing: 10px;
+                HorizontalBox {
+                    alignment: space-between;
+                    Text { text: "Library & Custom Lists"; color: root.text-primary; font-size: 18px; font-weight: 700; }
+                    HorizontalBox {
+                        spacing: 8px;
+                        Button { text: "Export List (.ompl)..."; primary: true; clicked => { root.export-playlist(); } }
+                        Button { text: "Import .ompl..."; clicked => { root.import-playlist(); } }
+                    }
+                }
+
+                HorizontalBox {
+                    spacing: 8px;
+                    Text { text: "Active List:"; color: root.text-muted; vertical-alignment: center; }
+                    ComboBox {
+                        model: root.custom-lists;
+                        current-value <=> root.active-library-list;
+                        width: 190px;
+                        selected(val) => { root.select-library-list(val); }
+                    }
+                    Button { text: "🗑 Delete List"; enabled: root.active-library-list != "Favorites"; clicked => { root.delete-list(root.active-library-list); } }
+                    Rectangle { width: 10px; }
+                    new-list-edit := LineEdit {
+                        placeholder-text: "New list name (e.g. Top RPGs, Sci-Fi)...";
+                        text <=> root.new-list-name;
+                        accepted => { root.create-list(self.text); }
+                    }
+                    Button { text: "+ Create List"; clicked => { root.create-list(new-list-edit.text); } }
+                }
+
+                HorizontalBox {
+                    spacing: 14px;
+                    vertical-stretch: 1;
+
+                    ListView {
+                        horizontal-stretch: 2;
+                        for item in root.library-items : Rectangle {
+                            height: 116px;
+                            background: root.bg-card;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: root.border-card;
+
+                            TouchArea { clicked => { root.select-lib-item(item.id); } }
+
+                            HorizontalBox {
+                                padding: 10px;
+                                spacing: 12px;
+
+                                Rectangle {
+                                    width: 68px;
+                                    height: 92px;
+                                    background: root.bg-main;
+                                    border-radius: 6px;
+                                    clip: true;
+                                    if item.has_cover : Image { source: item.cover; width: 100%; height: 100%; image-fit: cover; }
+                                    if !item.has_cover : Text { text: item.media_type; color: root.text-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+
+                                VerticalBox {
+                                    spacing: 3px;
+                                    horizontal-stretch: 1;
+                                    alignment: start;
+                                    HorizontalBox {
+                                        padding: 0px;
+                                        spacing: 8px;
+                                        Text { text: item.title; color: root.text-primary; font-size: 15px; font-weight: 700; overflow: elide; }
+                                        if item.user_status != "" : Rectangle {
+                                            background: root.border-card;
+                                            border-radius: 4px;
+                                            height: 20px;
+                                            width: 96px;
+                                            Text { text: item.user_status; color: root.accent-color; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                        }
+                                    }
+                                    Text { text: item.media_type + " • " + item.creator + " • " + item.year + " • ★ " + item.rating + " • " + item.source; color: root.accent-color; font-size: 12px; overflow: elide; }
+                                    Text { text: item.description; color: root.text-muted; font-size: 12px; wrap: word-wrap; overflow: elide; }
+                                }
+
+                                VerticalBox {
+                                    alignment: center;
+                                    spacing: 4px;
+                                    Button {
+                                        text: item.user_status != "" ? item.user_status : ("Mark " + item.status_verb);
+                                        primary: item.user_status != "";
+                                        clicked => { root.toggle-media-completion(item.id, item.status_verb); }
+                                    }
+                                    Button { text: item.source == "Steam" ? "Open in Steam" : "Official Page ↗"; clicked => { root.open-official-page(item.id); } }
+                                    Button { text: "Remove"; clicked => { root.remove-from-list(item.id, root.active-library-list); } }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.has-selected-lib : Rectangle {
+                        width: 315px;
+                        background: root.bg-sidebar;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: root.border-card;
+                        ScrollView {
+                            VerticalBox {
+                                padding: 14px;
+                                spacing: 10px;
+                                alignment: start;
+                                HorizontalBox {
+                                    alignment: space-between;
+                                    padding: 0px;
+                                    Text { text: "Details"; color: root.text-muted; font-size: 12px; vertical-alignment: center; }
+                                    Button { text: "✕"; width: 32px; clicked => { root.has-selected-lib = false; } }
+                                }
+                                Rectangle {
+                                    height: 190px;
+                                    background: root.bg-main;
+                                    border-radius: 6px;
+                                    clip: true;
+                                    if root.selected-lib-item.has_cover : Image { source: root.selected-lib-item.cover; width: 100%; height: 100%; image-fit: contain; }
+                                }
+                                Text { text: root.selected-lib-item.title; color: root.text-primary; font-size: 16px; font-weight: 700; wrap: word-wrap; }
+                                Text { text: root.selected-lib-item.media_type + " • " + root.selected-lib-item.year + " • ★ " + root.selected-lib-item.rating; color: root.accent-color; font-size: 12px; }
+                                Text { text: "Creator / Artist: " + root.selected-lib-item.creator; color: root.text-primary; font-size: 12px; wrap: word-wrap; }
+                                Text { text: root.selected-lib-item.description; color: root.text-muted; font-size: 12px; wrap: word-wrap; }
+                                Button { text: root.selected-lib-item.source == "Steam" ? "Open in Steam App ↗" : "Open Official Page ↗"; primary: true; clicked => { root.open-official-page(root.selected-lib-item.id); } }
+                                Button { text: "Find in Extensions"; clicked => { root.find-in-sources(root.selected-lib-item.title); } }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // =========================================================
+            // TAB 2: CINEMA-GRADE NATIVE LIBMPV PLAYER (EDGE-TO-EDGE + FLOATING HUD)
+            // =========================================================
+            if root.active-tab == 2 : VerticalBox {
+                padding: 0px;
+                spacing: root.is-fullscreen ? 0px : 8px;
+
+                if !root.is-fullscreen : HorizontalBox {
+                    spacing: 8px;
+                    Button { text: "← Back"; clicked => { root.player-go-back(); } }
+                    Button { text: "Browse File..."; primary: true; clicked => { root.browse-media-file(); } }
+                    path-input := LineEdit {
+                        placeholder-text: "Open any video (.mp4, .mkv), audio (.flac, .mp3), stream URL, or photo...";
+                        text <=> root.current-media-path;
+                        accepted => { root.play-media(self.text); }
+                    }
+                    Button { text: "Play"; clicked => { root.play-media(path-input.text); } }
+                    if root.resolution-badge != "" : Rectangle {
+                        background: root.bg-card;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: root.accent-color;
+                        width: 175px;
+                        height: 32px;
+                        Text {
+                            text: root.resolution-badge;
+                            color: root.accent-color;
+                            font-size: 11px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Edge-to-Edge Video Stage with Floating Glassmorphic HUD & Track Drawers
+                Rectangle {
+                    background: #000000;
+                    border-radius: root.is-fullscreen ? 0px : 10px;
+                    border-width: root.is-fullscreen ? 0px : 1px;
+                    border-color: root.border-card;
+                    vertical-stretch: 1;
+                    clip: true;
+
+                    // Click video surface to focus keyboard & toggle HUD; hide mouse cursor automatically in fullscreen!
+                    TouchArea {
+                        mouse-cursor: (!root.is-fullscreen || root.show-player-hud) ? default : none;
+                        moved => {
+                            if root.is-fullscreen && !root.show-player-hud {
+                                root.show-player-hud = true;
+                            }
+                        }
+                        clicked => {
+                            key-scope.focus();
+                            if root.track-drawer-mode != 0 {
+                                root.track-drawer-mode = 0;
+                            } else {
+                                root.show-player-hud = !root.show-player-hud;
+                            }
+                        }
+                        double-clicked => { root.toggle-fullscreen(); }
+                    }
+
+                    if root.has-video-frame : Image {
+                        source: root.video-frame;
+                        width: 100%;
+                        height: 100%;
+                        image-fit: root.fit-mode == 0 ? contain : (root.fit-mode == 1 ? cover : fill);
+                    }
+
+                    if !root.has-video-frame : VerticalBox {
+                        alignment: center;
+                        spacing: 8px;
+                        Text { text: root.current-media-title; color: root.text-primary; font-size: 20px; font-weight: 700; horizontal-alignment: center; }
+                        Text {
+                            text: root.is-playing ? "Playing lossless audio via PipeWire (libmpv)" : "Native libmpv Player — Click 'Browse File...' or launch any Stremio stream";
+                            color: root.text-muted;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    // Live Buffering / Loading Pill Overlay
+                    if root.is-buffering : Rectangle {
+                        width: 240px;
+                        height: 46px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        background: #0d1017dd;
+                        border-radius: 23px;
+                        border-width: 1px;
+                        border-color: root.accent-color;
+                        Text {
+                            text: root.buffer-percent > 0 ? ("⏳ Buffering… " + root.buffer-percent + "%") : "⏳ Loading stream…";
+                            color: #ffffff;
+                            font-size: 14px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // Floating Top Title Bar (visible when HUD is shown in Fullscreen)
+                    if root.is-fullscreen && root.show-player-hud : Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: 100%;
+                        height: 54px;
+                        background: #090b10cc;
+                        HorizontalBox {
+                            padding: 12px;
+                            spacing: 12px;
+                            Button { text: "← Back"; clicked => { root.player-go-back(); } }
+                            Text {
+                                text: root.current-media-title;
+                                color: #ffffff;
+                                font-size: 15px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if root.resolution-badge != "" : Rectangle {
+                                background: #1e293bcc;
+                                border-radius: 4px;
+                                border-width: 1px;
+                                border-color: root.accent-color;
+                                height: 24px;
+                                width: 175px;
+                                Text {
+                                    text: root.resolution-badge;
+                                    color: root.accent-color;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Button { text: "Exit Fullscreen"; primary: true; clicked => { root.toggle-fullscreen(); } }
+                        }
+                    }
+
+                    // Audio / Subtitle Track Selector Drawer (VLC / Stremio Style!)
+                    if root.track-drawer-mode != 0 : Rectangle {
+                        width: 340px;
+                        height: 290px;
+                        x: parent.width - self.width - 18px;
+                        y: parent.height - self.height - 118px;
+                        background: #10141ef2;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: root.accent-color;
+                        VerticalBox {
+                            padding: 12px;
+                            spacing: 8px;
+                            HorizontalBox {
+                                padding: 0px;
+                                alignment: space-between;
+                                Text {
+                                    text: root.track-drawer-mode == 1 ? "🔊 Select Audio Language" : "💬 Select Subtitle Track";
+                                    color: #ffffff;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                                Button { text: "✕"; width: 30px; clicked => { root.track-drawer-mode = 0; } }
+                            }
+                            if root.track-drawer-mode == 1 : ListView {
+                                for tr in root.audio-tracks : Rectangle {
+                                    height: 38px;
+                                    background: tr.selected ? root.accent-color : #1c2233;
+                                    border-radius: 6px;
+                                    TouchArea {
+                                        clicked => {
+                                            root.select-audio-track(tr.id);
+                                            root.track-drawer-mode = 0;
+                                        }
+                                    }
+                                    Text {
+                                        text: (tr.selected ? "✓  " : "    ") + tr.label;
+                                        color: tr.selected ? #0b0e14 : #f8fafc;
+                                        font-size: 13px;
+                                        font-weight: tr.selected ? 700 : 500;
+                                        x: 10px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                            if root.track-drawer-mode == 2 : ListView {
+                                for tr in root.sub-tracks : Rectangle {
+                                    height: 38px;
+                                    background: tr.selected ? root.accent-color : #1c2233;
+                                    border-radius: 6px;
+                                    TouchArea {
+                                        clicked => {
+                                            root.select-sub-track(tr.id);
+                                            root.track-drawer-mode = 0;
+                                        }
+                                    }
+                                    Text {
+                                        text: (tr.selected ? "✓  " : "    ") + tr.label;
+                                        color: tr.selected ? #0b0e14 : #f8fafc;
+                                        font-size: 13px;
+                                        font-weight: tr.selected ? 700 : 500;
+                                        x: 10px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Floating Bottom Glassmorphic Control HUD (Hidden cleanly when user clicks video in fullscreen!)
+                    if !root.is-fullscreen || root.show-player-hud : Rectangle {
+                        x: 0px;
+                        y: parent.height - self.height;
+                        width: 100%;
+                        height: 98px;
+                        background: #090b10d8;
+                        VerticalBox {
+                            padding: 10px;
+                            spacing: 6px;
+
+                            // Instant-Seek Timeline
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: 10px;
+                                Text { text: root.time-display; color: #f8fafc; font-size: 12px; font-weight: 600; vertical-alignment: center; width: 104px; }
+                                Slider {
+                                    minimum: 0;
+                                    maximum: root.playback-duration > 0 ? root.playback-duration : 100;
+                                    value <=> root.playback-pos;
+                                    released(val) => { root.seek-media(val); }
+                                }
+                            }
+
+                            // Transport, Skip, Track Menus, Fit & Fullscreen
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: 8px;
+                                Button { text: root.is-playing ? "⏸ Pause" : "▶ Play"; primary: true; clicked => { root.toggle-pause(); } }
+                                Button { text: "⏪ -10s"; clicked => { root.seek-relative(-10.0); } }
+                                Button { text: "+10s ⏩"; clicked => { root.seek-relative(10.0); } }
+                                if root.has-next-episode : Button { text: "Next Ep ⏭"; clicked => { root.play-next-episode(); } }
+                                Button { text: "⏹"; width: 34px; clicked => { root.stop-media(); } }
+                                Button {
+                                    text: root.playback-speed == 1.0 ? "1.0x" : (root.playback-speed == 1.25 ? "1.25x" : (root.playback-speed == 1.5 ? "1.5x" : (root.playback-speed == 2.0 ? "2.0x" : "0.75x")));
+                                    clicked => { root.cycle-playback-speed(); }
+                                }
+                                Button {
+                                    text: root.fit-mode == 0 ? "Fit" : (root.fit-mode == 1 ? "Crop" : "Stretch");
+                                    clicked => { root.fit-mode = mod(root.fit-mode + 1, 3); }
+                                }
+                                Button {
+                                    text: root.active-audio-track;
+                                    primary: root.track-drawer-mode == 1;
+                                    clicked => { root.track-drawer-mode = root.track-drawer-mode == 1 ? 0 : 1; }
+                                }
+                                Button {
+                                    text: root.active-sub-track;
+                                    primary: root.track-drawer-mode == 2;
+                                    clicked => { root.track-drawer-mode = root.track-drawer-mode == 2 ? 0 : 2; }
+                                }
+                                Button {
+                                    text: root.is-fullscreen ? "🗗 Exit" : "⛶ FS";
+                                    clicked => { root.toggle-fullscreen(); }
+                                }
+                                Button { text: "mpv ↗"; clicked => { root.popout-native-mpv(); } }
+                                Rectangle { horizontal-stretch: 1; }
+                                Button { text: root.is-muted ? "🔇" : "🔊"; width: 36px; clicked => { root.toggle-mute(); } }
+                                Slider { width: 100px; minimum: 0; maximum: 130; value <=> root.volume; changed(val) => { root.set-volume(val); } }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // =========================================================
+            // TAB 3: MOVIES & SHOWS (STREMIO ADDONS + CONTINUE WATCHING)
+            // =========================================================
+            if root.active-tab == 3 : VerticalBox {
+                spacing: 8px;
+
+                if !root.is-fullscreen : HorizontalBox {
+                    spacing: 8px;
+                    Button { text: "▶ Browse & Streams (Stremio)"; primary: root.movies-subtab == 0; clicked => { root.movies-subtab = 0; } }
+                    Button { text: "⏱ Continue Watching"; primary: root.movies-subtab == 1; clicked => { root.movies-subtab = 1; } }
+                }
+
+                // SUBTAB 2: VIDEO & ANIME ADDONS (STREMIO PROTOCOL — PLAYS DIRECTLY IN PLAYER!)
+                if root.movies-subtab == 0 : VerticalBox {
+                    spacing: 10px;
+                    vertical-stretch: 1;
+                    Text { text: "Video & Anime Addons (Stremio manifest.json Protocol — Streams Directly to Player)"; color: root.text-primary; font-size: 16px; font-weight: 700; }
+                    HorizontalBox {
+                        spacing: 8px;
+                        va-input := LineEdit {
+                            text <=> root.video-addon-url-input;
+                            placeholder-text: "Paste any Stremio addon URL (https://.../manifest.json or stremio://...)";
+                        }
+                        Button { text: "+ Add Video Addon"; primary: true; clicked => { root.add-video-addon(va-input.text); } }
+                    }
+                    HorizontalBox {
+                        spacing: 8px;
+                        v-search := LineEdit {
+                            placeholder-text: "Search Movies, Series, or Anime across your Video Addons...";
+                            text <=> root.video-search-query;
+                            accepted => { root.search-video-addons(self.text); }
+                        }
+                        Button { text: "Search Videos"; primary: true; clicked => { root.search-video-addons(v-search.text); } }
+                    }
+
+                    HorizontalBox {
+                        spacing: 12px;
+                        vertical-stretch: 1;
+
+                        // Video Search Results
+                        ListView {
+                            horizontal-stretch: 2;
+                            for v in root.video-search-results : Rectangle {
+                                height: 104px;
+                                background: root.bg-card;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: root.border-card;
+                                HorizontalBox {
+                                    padding: 10px;
+                                    spacing: 12px;
+                                    Rectangle {
+                                        width: 64px;
+                                        height: 84px;
+                                        background: root.bg-main;
+                                        border-radius: 6px;
+                                        clip: true;
+                                        if v.has_cover : Image { source: v.cover; width: 100%; height: 100%; image-fit: cover; }
+                                    }
+                                    VerticalBox {
+                                        spacing: 3px;
+                                        horizontal-stretch: 1;
+                                        HorizontalBox {
+                                            padding: 0px;
+                                            spacing: 8px;
+                                            Text { text: v.title; color: root.text-primary; font-size: 14px; font-weight: 700; overflow: elide; }
+                                            if v.status_badge != "" : Rectangle {
+                                                background: root.border-card;
+                                                border-radius: 4px;
+                                                height: 20px;
+                                                width: 110px;
+                                                Text { text: v.status_badge; color: root.accent-color; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                            }
+                                        }
+                                        Text { text: v.source + " • " + v.author; color: root.accent-color; font-size: 12px; }
+                                        Text { text: v.description; color: root.text-muted; font-size: 12px; wrap: word-wrap; overflow: elide; }
+                                    }
+                                    VerticalBox {
+                                        alignment: center;
+                                        Button { text: "Streams →"; primary: true; clicked => { root.load-video-streams(v.id, v.title); } }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Right Column: Stremio-Style Episodes + Rich Multi-Line Stream Cards (Resolution, Size, Language, Seeders!)
+                        Rectangle {
+                            width: 470px;
+                            background: root.bg-sidebar;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: root.border-card;
+                            VerticalBox {
+                                padding: 12px;
+                                spacing: 8px;
+                                Text {
+                                    text: root.active-video-title == "" ? "Installed Video Addons" : root.active-video-title;
+                                    color: root.text-primary;
+                                    font-size: 15px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+
+                                // Season Picker + Episodes list (Stremio Style!)
+                                if root.video-seasons.length > 0 : VerticalBox {
+                                    spacing: 6px;
+                                    padding: 0px;
+                                    height: 235px;
+                                    HorizontalBox {
+                                        padding: 0px;
+                                        spacing: 8px;
+                                        Text { text: "Season:"; color: root.accent-color; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+                                        ComboBox {
+                                            model: root.video-seasons;
+                                            current-value <=> root.selected-video-season;
+                                            width: 150px;
+                                            selected(val) => { root.select-video-season(val); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    ListView {
+                                        for ep in root.video-episodes : Rectangle {
+                                            height: 48px;
+                                            background: ep.id == root.active-episode-id ? root.border-card : root.bg-card;
+                                            border-radius: 6px;
+                                            border-width: ep.id == root.active-episode-id ? 1px : 0px;
+                                            border-color: root.accent-color;
+                                            HorizontalBox {
+                                                padding: 8px;
+                                                alignment: space-between;
+                                                VerticalBox {
+                                                    padding: 0px;
+                                                    spacing: 1px;
+                                                    Text { text: ep.label; color: root.text-primary; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                    Text { text: ep.released + (ep.progress_text == "" ? "" : (" • " + ep.progress_text)); color: root.accent-color; font-size: 11px; }
+                                                }
+                                                HorizontalBox {
+                                                    padding: 0px;
+                                                    spacing: 6px;
+                                                    Button {
+                                                        text: ep.is_watched ? "✓ Watched" : "Mark Watched";
+                                                        clicked => { root.toggle-episode-watched(ep.id, ep.label); }
+                                                    }
+                                                    Button {
+                                                        text: ep.id == root.active-episode-id ? "Selected ✓" : "Streams →";
+                                                        primary: ep.id == root.active-episode-id;
+                                                        clicked => { root.select-video-episode(ep.id, ep.label); }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Rich Multi-Line Stream Cards (Resolution, Size, Seeders, Language, Full Filename!)
+                                if root.video-streams.length > 0 : VerticalBox {
+                                    spacing: 4px;
+                                    padding: 0px;
+                                    vertical-stretch: 1;
+                                    Text { text: "Available Streams (Click Play):"; color: root.accent-color; font-size: 12px; font-weight: 600; }
+                                    ListView {
+                                        for st in root.video-streams : Rectangle {
+                                            height: 92px;
+                                            background: root.bg-card;
+                                            border-radius: 8px;
+                                            border-width: 1px;
+                                            border-color: root.border-card;
+                                            HorizontalBox {
+                                                padding: 10px;
+                                                spacing: 10px;
+                                                VerticalBox {
+                                                    padding: 0px;
+                                                    spacing: 2px;
+                                                    horizontal-stretch: 1;
+                                                    HorizontalBox {
+                                                        padding: 0px;
+                                                        spacing: 8px;
+                                                        Text { text: st.header; color: root.accent-color; font-size: 12px; font-weight: 700; overflow: elide; }
+                                                        if st.is_last_used : Rectangle {
+                                                            background: #facc15;
+                                                            border-radius: 4px;
+                                                            height: 18px;
+                                                            width: 78px;
+                                                            Text { text: "LAST USED"; color: #0f172a; font-size: 10px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; }
+                                                        }
+                                                    }
+                                                    if st.filename != "" : Text { text: "📄 " + st.filename; color: root.text-primary; font-size: 11px; font-weight: 600; overflow: elide; }
+                                                    Text { text: st.details; color: root.text-muted; font-size: 10px; wrap: word-wrap; overflow: elide; }
+                                                }
+                                                VerticalBox {
+                                                    alignment: center;
+                                                    Button { text: "▶ Play"; primary: true; clicked => { root.play-video-stream(st.url, root.active-video-title); } }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text { text: "Active Addons:"; color: root.text-muted; font-size: 12px; }
+                                ListView {
+                                    height: 110px;
+                                    for a in root.installed-video-addons : Rectangle {
+                                        height: 44px;
+                                        background: root.bg-card;
+                                        border-radius: 6px;
+                                        HorizontalBox {
+                                            padding: 8px;
+                                            alignment: space-between;
+                                            Text { text: a.name; color: root.text-primary; font-size: 12px; vertical-alignment: center; overflow: elide; }
+                                            Button { text: "Remove"; clicked => { root.remove-video-addon(a.manifest_url); } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+
+                // SUBTAB 1: CONTINUE WATCHING (Inside Movies & Shows!)
+                if root.movies-subtab == 1 : VerticalBox {
+                    vertical-stretch: 1;
+                spacing: 12px;
+                HorizontalBox {
+                    alignment: space-between;
+                    VerticalBox {
+                        padding: 0px;
+                        spacing: 2px;
+                        Text { text: "⏱ Continue Watching & History"; color: root.text-primary; font-size: 20px; font-weight: 800; }
+                        Text { text: "Pick up any movie, episode, or local video right where you left off"; color: root.text-muted; font-size: 12px; }
+                    }
+                }
+
+                if root.watch-history.length == 0 : Rectangle {
+                    vertical-stretch: 1;
+                    background: root.bg-card;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: root.border-card;
+                    Text {
+                        text: "No watch history yet — play any movie, episode, or video file and it will appear here automatically.";
+                        color: root.text-muted;
+                        font-size: 14px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.watch-history.length > 0 : ListView {
+                    vertical-stretch: 1;
+                    for item in root.watch-history : Rectangle {
+                        height: 98px;
+                        background: root.bg-card;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: root.border-card;
+                        HorizontalBox {
+                            padding: 14px;
+                            spacing: 14px;
+                            VerticalBox {
+                                padding: 0px;
+                                spacing: 5px;
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                Text { text: item.title; color: root.text-primary; font-size: 16px; font-weight: 700; overflow: elide; }
+                                Text {
+                                    text: (item.episode_label == "" ? "Movie / Local Video" : item.episode_label) + "  •  " + item.time_text;
+                                    color: root.accent-color;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                // Sleek progress bar
+                                Rectangle {
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: root.bg-main;
+                                    clip: true;
+                                    Rectangle {
+                                        x: 0px;
+                                        y: 0px;
+                                        height: 100%;
+                                        width: parent.width * item.progress_ratio;
+                                        border-radius: 3px;
+                                        background: root.accent-color;
+                                    }
+                                }
+                            }
+                            HorizontalBox {
+                                spacing: 8px;
+                                alignment: center;
+                                Button {
+                                    text: item.media_type == "local" ? "▶ Resume" : "Open & Pick Stream →";
+                                    primary: true;
+                                    clicked => { root.open-history-entry(item.media_key, item.media_type, item.title, item.episode_label); }
+                                }
+                                Button {
+                                    text: "✕";
+                                    width: 36px;
+                                    clicked => { root.remove-history-item(item.media_key); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            }
+
+            // =========================================================
+            // TAB 6: MANGA (BROWSE, READER, LIBRARY, INSTALLED & REPOS)
+            // =========================================================
+            if root.active-tab == 6 : VerticalBox {
+                spacing: 8px;
+
+                if !root.is-fullscreen : HorizontalBox {
+                    spacing: 8px;
+                    Button { text: "📖 Browse & Reader"; primary: root.manga-subtab == 0; clicked => { root.manga-subtab = 0; } }
+                    Button { text: "★ My Manga Library"; primary: root.manga-subtab == 1; clicked => { root.manga-subtab = 1; } }
+                    Button { text: "Installed Extensions"; primary: root.manga-subtab == 2; clicked => { root.manga-subtab = 2; } }
+                    Button { text: "Manga Repos (Install)"; primary: root.manga-subtab == 3; clicked => { root.manga-subtab = 3; } }
+                }
+
+                // SUBTAB 0: MANGA BROWSE
+                if root.manga-subtab == 0 && !root.reader-open : VerticalBox {
+                    spacing: 10px;
+                    vertical-stretch: 1;
+
+                    HorizontalBox {
+                        spacing: 8px;
+                        Text { text: "Active Source:"; color: root.text-muted; vertical-alignment: center; font-size: 12px; }
+                        ext-picker := ComboBox { model: root.installed-ext-names; current-value <=> root.selected-ext-name; width: 240px; }
+                        Button { text: "↻"; width: 36px; clicked => { root.refresh-sources(); } }
+                        src-search := LineEdit {
+                            placeholder-text: "Search inside selected extension (e.g. Naruto, Solo Leveling)...";
+                            text <=> root.source-search-query;
+                            accepted => { root.search-sources(self.text, root.selected-ext-name); }
+                        }
+                        Button { text: "Search"; primary: true; clicked => { root.search-sources(src-search.text, root.selected-ext-name); } }
+                    }
+
+                    HorizontalBox {
+                        spacing: 12px;
+                        vertical-stretch: 1;
+
+                        ListView {
+                            horizontal-stretch: 2;
+                            for entry in root.source-results : Rectangle {
+                                height: 112px;
+                                background: root.bg-card;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: root.border-card;
+                                HorizontalBox {
+                                    padding: 10px;
+                                    spacing: 12px;
+                                    Rectangle {
+                                        width: 68px;
+                                        height: 92px;
+                                        background: root.bg-main;
+                                        border-radius: 6px;
+                                        clip: true;
+                                        if entry.has_cover : Image { source: entry.cover; width: 100%; height: 100%; image-fit: cover; }
+                                        if !entry.has_cover : Text { text: "Manga"; color: root.text-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                    VerticalBox {
+                                        spacing: 3px;
+                                        horizontal-stretch: 1;
+                                        Text { text: entry.title; color: root.text-primary; font-size: 14px; font-weight: 700; overflow: elide; }
+                                        Text { text: entry.source + " • " + entry.author; color: root.accent-color; font-size: 12px; }
+                                        Text { text: entry.description; color: root.text-muted; font-size: 12px; wrap: word-wrap; overflow: elide; }
+                                    }
+                                    VerticalBox {
+                                        alignment: center;
+                                        spacing: 6px;
+                                        Button { text: "Chapters →"; primary: true; clicked => { root.load-chapters(entry.id, entry.title); } }
+                                        Button { text: "★ Save to Lib"; clicked => { root.save-to-ext-library(entry.id); } }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Chapter List Panel
+                        Rectangle {
+                            width: 340px;
+                            background: root.bg-sidebar;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: root.border-card;
+                            VerticalBox {
+                                padding: 12px;
+                                spacing: 8px;
+                                Text {
+                                    text: root.active-manga-title == "" ? "Select a title to view chapters" : root.active-manga-title;
+                                    color: root.text-primary;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    wrap: word-wrap;
+                                }
+                                if root.active-manga-title != "" : HorizontalBox {
+                                    padding: 0px;
+                                    spacing: 6px;
+                                    Button {
+                                        text: root.chapters-ascending ? "↑ Oldest" : "↓ Newest";
+                                        clicked => { root.toggle-chapter-sort(); }
+                                    }
+                                    Button {
+                                        text: root.chapters-unread-only ? "Unread ✓" : "Unread";
+                                        primary: root.chapters-unread-only;
+                                        clicked => { root.toggle-chapter-unread-filter(); }
+                                    }
+                                    Button {
+                                        text: "✓ All Read";
+                                        clicked => { root.mark-all-chapters-read(); }
+                                    }
+                                }
+                                ListView {
+                                    for ch in root.source-chapters : Rectangle {
+                                        height: 46px;
+                                        background: root.bg-card;
+                                        border-radius: 6px;
+                                        HorizontalBox {
+                                            padding: 8px;
+                                            alignment: space-between;
+                                            Text {
+                                                text: (ch.is_read ? "✓ " : "") + "Ch. " + ch.chapter_num + " — " + ch.title;
+                                                color: ch.is_read ? root.text-muted : root.text-primary;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            Button { text: ch.is_read ? "Re-read" : "Read"; clicked => { root.open-chapter(ch.id); } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // BUILT-IN MANHWA-READY VERTICAL STRIP & SINGLE-PAGE READER (WITH FULLSCREEN + ZOOM)
+                if root.manga-subtab == 0 && root.reader-open : VerticalBox {
+                    spacing: 6px;
+                    vertical-stretch: 1;
+                    HorizontalBox {
+                        spacing: 8px;
+                        Button { text: "← Back"; clicked => { root.close-reader(); } }
+                        Button { text: "◀ Prev Ch."; clicked => { root.reader-prev-chapter(); } }
+                        Button { text: "Next Ch. ▶"; primary: true; clicked => { root.reader-next-chapter(); } }
+                        Text {
+                            text: root.active-manga-title + " (" + root.reader-page-total + " pages)";
+                            color: root.text-primary;
+                            font-size: 13px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.reader-vertical-mode : Button {
+                            text: "Width -";
+                            clicked => { root.reader-page-width = max(480px, root.reader-page-width - 120px); }
+                        }
+                        if root.reader-vertical-mode : Button {
+                            text: "Width +";
+                            clicked => { root.reader-page-width = min(1400px, root.reader-page-width + 120px); }
+                        }
+                        Button {
+                            text: root.reader-vertical-mode ? "Mode: Manhwa Strip" : "Mode: Single Page";
+                            primary: true;
+                            clicked => { root.reader-vertical-mode = !root.reader-vertical-mode; }
+                        }
+                        if !root.reader-vertical-mode : Button { text: "◀ Prev"; clicked => { root.reader-prev-page(); } }
+                        if !root.reader-vertical-mode : Button { text: "Next ▶"; clicked => { root.reader-next-page(); } }
+                        Button {
+                            text: root.is-fullscreen ? "Exit Fullscreen" : "⛶ Fullscreen";
+                            primary: root.is-fullscreen;
+                            clicked => { root.toggle-fullscreen(); }
+                        }
+                    }
+
+                    // VERTICAL ENDLESS STRIP (EXACT ASPECT RATIO — PERFECT FOR LONG MANHWA PANELS!)
+                    if root.reader-vertical-mode : Rectangle {
+                        background: #05070b;
+                        border-radius: root.is-fullscreen ? 0px : 8px;
+                        vertical-stretch: 1;
+                        clip: true;
+                        ScrollView {
+                            width: 100%;
+                            height: 100%;
+                            content-y <=> root.reader-scroll-y;
+                            VerticalLayout {
+                                alignment: start;
+                                spacing: 0px;
+                                padding: 0px;
+                                for pg in root.reader-strip-pages : HorizontalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: root.reader-page-width;
+                                        height: pg.loaded ? (root.reader-page-width * pg.aspect_ratio) : 110px;
+                                        background: #05070b;
+                                        if pg.loaded : Image {
+                                            source: pg.img;
+                                            width: 100%;
+                                            height: 100%;
+                                            image-fit: fill;
+                                        }
+                                        if !pg.loaded : Text {
+                                            text: "Loading page " + (pg.index + 1) + "...";
+                                            color: root.text-muted;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: root.reader-page-width;
+                                        height: 90px;
+                                        background: root.bg-card;
+                                        border-radius: 8px;
+                                        HorizontalBox {
+                                            alignment: center;
+                                            spacing: 14px;
+                                            Text { text: "End of Chapter"; color: root.text-muted; font-size: 14px; vertical-alignment: center; }
+                                            Button { text: "Continue to Next Chapter ▶"; primary: true; clicked => { root.reader-next-chapter(); } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // SINGLE PAGE MODE
+                    if !root.reader-vertical-mode : Rectangle {
+                        background: #05070b;
+                        border-radius: root.is-fullscreen ? 0px : 8px;
+                        vertical-stretch: 1;
+                        clip: true;
+                        Image {
+                            source: root.reader-page-image;
+                            width: 100%;
+                            height: 100%;
+                            image-fit: contain;
+                        }
+                    }
+                }
+
+
+                // SUBTAB 1: MY EXTENSION LIBRARY (SAVED MANGA)
+                if root.manga-subtab == 1 : VerticalBox {
+                    spacing: 10px;
+                    vertical-stretch: 1;
+                    Text { text: "My Extension Library — Saved Manga from Your Installed Extensions"; color: root.text-primary; font-size: 16px; font-weight: 700; }
+                    ListView {
+                        for entry in root.ext-library-items : Rectangle {
+                            height: 110px;
+                            background: root.bg-card;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: root.border-card;
+                            HorizontalBox {
+                                padding: 10px;
+                                spacing: 12px;
+                                Rectangle {
+                                    width: 68px;
+                                    height: 90px;
+                                    background: root.bg-main;
+                                    border-radius: 6px;
+                                    clip: true;
+                                    if entry.has_cover : Image { source: entry.cover; width: 100%; height: 100%; image-fit: cover; }
+                                }
+                                VerticalBox {
+                                    spacing: 3px;
+                                    horizontal-stretch: 1;
+                                    Text { text: entry.title; color: root.text-primary; font-size: 15px; font-weight: 700; overflow: elide; }
+                                    Text { text: entry.source + " • " + entry.author; color: root.accent-color; font-size: 12px; }
+                                    Text { text: entry.description; color: root.text-muted; font-size: 12px; wrap: word-wrap; overflow: elide; }
+                                }
+                                VerticalBox {
+                                    alignment: center;
+                                    spacing: 4px;
+                                    if entry.status_badge != "" : Button {
+                                        text: entry.status_badge;
+                                        primary: true;
+                                        clicked => { root.resume-ext-manga(entry.id, entry.title); }
+                                    }
+                                    Button {
+                                        text: "Chapters →";
+                                        clicked => {
+                                            root.manga-subtab = 0;
+                                            root.reader-open = false;
+                                            root.load-chapters(entry.id, entry.title);
+                                        }
+                                    }
+                                    Button { text: "Remove"; clicked => { root.remove-from-ext-library(entry.id); } }
+                                }
+                            }
+                        }
+                    }
+                }
+
+
+                // SUBTAB 3: INSTALLED MANGA EXTENSIONS
+                if root.manga-subtab == 2 : VerticalBox {
+                    spacing: 10px;
+                    vertical-stretch: 1;
+                    Text { text: "Installed Manga Extensions (Managed by Built-in Suwayomi Runtime)"; color: root.text-primary; font-size: 15px; font-weight: 600; }
+                    ListView {
+                        for ext in root.installed-extensions : Rectangle {
+                            height: 62px;
+                            background: root.bg-card;
+                            border-radius: 6px;
+                            HorizontalBox {
+                                padding: 10px;
+                                alignment: space-between;
+                                VerticalBox {
+                                    Text { text: ext.name + " (v" + ext.version + ")"; color: root.text-primary; font-weight: 600; }
+                                    Text { text: ext.pkg + " • Lang: " + ext.lang; color: root.text-muted; font-size: 12px; }
+                                }
+                                HorizontalBox {
+                                    spacing: 8px;
+                                    Button { text: "Open / Browse"; primary: true; clicked => { root.browse-installed-ext(ext.name); } }
+                                    Button { text: "Uninstall"; clicked => { root.uninstall-extension(ext.pkg); } }
+                                }
+                            }
+                        }
+                    }
+                }
+
+
+                // SUBTAB 4: AVAILABLE MANGA REPOSITORIES (ALL 1,700+ EXTENSIONS!)
+                if root.manga-subtab == 3 : VerticalBox {
+                    spacing: 10px;
+                    vertical-stretch: 1;
+                    HorizontalBox {
+                        spacing: 8px;
+                        repo-input := LineEdit {
+                            text <=> root.repo-url-input;
+                            placeholder-text: "Paste index.pb or index.min.json repository URL...";
+                        }
+                        Button { text: "Fetch Repo"; primary: true; clicked => { root.fetch-repo(repo-input.text); } }
+                    }
+                    HorizontalBox {
+                        spacing: 8px;
+                        Button {
+                            text: "Preset: Keiyoushi (index.pb)";
+                            clicked => {
+                                root.repo-url-input = "https://github.com/keiyoushi/extensions/raw/repo/index.pb";
+                                root.fetch-repo(root.repo-url-input);
+                            }
+                        }
+                        Button {
+                            text: "Preset: FelipeGFA (index.pb)";
+                            clicked => {
+                                root.repo-url-input = "https://raw.githubusercontent.com/FelipeGFA/extensoes/refs/heads/repo/index.pb";
+                                root.fetch-repo(root.repo-url-input);
+                            }
+                        }
+                        Button { text: "Refresh Catalog"; clicked => { root.fetch-repo(""); } }
+                        LineEdit {
+                            placeholder-text: "Filter all 1,700+ extensions by name or lang (e.g. mangadex, en, de)...";
+                            text <=> root.repo-filter;
+                            edited(val) => { root.filter-repo(val); }
+                        }
+                    }
+                    ListView {
+                        for ext in root.available-extensions : Rectangle {
+                            height: 60px;
+                            background: root.bg-card;
+                            border-radius: 6px;
+                            HorizontalBox {
+                                padding: 10px;
+                                alignment: space-between;
+                                VerticalBox {
+                                    Text { text: ext.name + " (v" + ext.version + ")"; color: root.text-primary; font-weight: 600; }
+                                    Text { text: ext.pkg + " • Lang: " + ext.lang; color: root.text-muted; font-size: 12px; }
+                                }
+                                Button {
+                                    text: ext.installed ? "Installed ✓" : "Install";
+                                    enabled: !ext.installed;
+                                    clicked => { root.install-extension(ext.pkg, ext.name, ext.version, ext.lang, ext.apk_url); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // =========================================================
+            // TAB 7: MUSIC HUB (SPOTIFY • APPLE MUSIC • LOCAL MUSIC)
+            // =========================================================
+            if root.active-tab == 7 : VerticalBox {
+                spacing: 8px;
+                vertical-stretch: 1;
+
+                HorizontalBox {
+                    spacing: 8px;
+                    Button { text: "🟢 Spotify"; primary: root.music-subtab == 0; clicked => { root.music-subtab = 0; root.switch-music-subtab(0); } }
+                    Button { text: "🍎 Apple Music"; primary: root.music-subtab == 1; clicked => { root.music-subtab = 1; root.switch-music-subtab(1); } }
+                    Button { text: "⬇ Downloaded"; primary: root.music-subtab == 3; clicked => { root.music-subtab = 3; root.switch-music-subtab(3); } }
+                    Button { text: "📂 Local Music"; primary: root.music-subtab == 2; clicked => { root.music-subtab = 2; root.switch-music-subtab(2); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.music-subtab == 0 || root.music-subtab == 1 : HorizontalBox {
+                        padding: 0px;
+                        spacing: 6px;
+                        Text { text: "Web Stream Quality:"; color: root.text-muted; font-size: 11px; vertical-alignment: center; }
+                        ComboBox {
+                            model: root.web-audio-qualities;
+                            current-value <=> root.selected-web-audio-quality;
+                            width: 155px;
+                            selected(val) => { root.set-web-audio-quality(val); }
+                        }
+                    }
+                    if root.music-subtab == 2 : Text {
+                        text: "Native Full-Resolution via OmniMedia Player (libmpv)";
+                        color: root.accent-color;
+                        font-size: 11px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.music-subtab == 0 : Rectangle {
+                    background: root.bg-card;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: root.border-card;
+                    VerticalBox {
+                        padding: 12px;
+                        spacing: 8px;
+                        if !root.spotify-connected : VerticalBox {
+                            padding: 0px;
+                            spacing: 6px;
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: 8px;
+                                Text { text: "Redirect URI:"; color: root.text-muted; font-size: 12px; vertical-alignment: center; }
+                                LineEdit {
+                                    text: root.spotify-redirect-uri;
+                                    read-only: true;
+                                }
+                                Button { text: "📋 Copy URI"; clicked => { root.copy-redirect-uri(); } }
+                            }
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: 8px;
+                                sp-cid := LineEdit {
+                                    text <=> root.spotify-client-id;
+                                    placeholder-text: "Paste Spotify App Client ID (from developer.spotify.com)...";
+                                }
+                                Button { text: "🌐 Login with Spotify"; primary: true; clicked => { root.spotify-pkce-login(sp-cid.text); } }
+                            }
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: 8px;
+                                sp-tok := LineEdit {
+                                    text <=> root.spotify-token-input;
+                                    placeholder-text: "Or paste a Spotify OAuth Access Token directly...";
+                                }
+                                Button { text: "Connect Token"; clicked => { root.spotify-token-login(sp-tok.text); } }
+                            }
+                        }
+
+                        if root.spotify-connected : HorizontalBox {
+                            padding: 0px;
+                            spacing: 8px;
+                            Button { text: "♥ Liked & Playlists"; primary: true; clicked => { root.spotify-load-library(); } }
+                            Text { text: "Play via:"; color: root.text-muted; font-size: 12px; vertical-alignment: center; }
+                            ComboBox {
+                                model: root.spotify-device-names;
+                                current-value <=> root.selected-spotify-device;
+                                width: 270px;
+                            }
+                            Button { text: "↻ Devices"; clicked => { root.spotify-refresh-devices(); } }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text { text: root.spotify-user-label; color: root.accent-color; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+                            Button { text: "Logout"; clicked => { root.spotify-logout(); } }
+                        }
+                    }
+                }
+
+                if root.music-subtab == 1 : Rectangle {
+                    background: root.bg-card;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: root.border-card;
+                    VerticalBox {
+                        padding: 12px;
+                        spacing: 8px;
+                        if !root.apple-connected : VerticalBox {
+                            padding: 0px;
+                            spacing: 6px;
+                            Text {
+                                text: "Login with Apple Music (Developer Token + Media-User-Token — full Library & Playlists, streams directly in-app without Apple Music open):";
+                                color: root.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: 8px;
+                                am-dev := LineEdit { text <=> root.apple-dev-token; placeholder-text: "Apple Music Developer Token (JWT)..."; }
+                                am-usr := LineEdit { text <=> root.apple-user-token; placeholder-text: "Media-User-Token..."; }
+                                am-sf := LineEdit { text <=> root.apple-storefront; width: 64px; placeholder-text: "de"; }
+                                Button { text: "Connect"; primary: true; clicked => { root.apple-connect(am-dev.text, am-usr.text, am-sf.text); } }
+                                Button { text: "Web ↗"; clicked => { root.apple-open-web(); } }
+                            }
+                        }
+
+                        if root.apple-connected : HorizontalBox {
+                            padding: 0px;
+                            spacing: 8px;
+                            Button { text: "📚 Load Apple Library & Playlists"; primary: true; clicked => { root.apple-load-library(); } }
+                            Button { text: "Apple Music Web ↗"; clicked => { root.apple-open-web(); } }
+                            Rectangle { horizontal-stretch: 1; }
+                            Button { text: "Logout"; clicked => { root.apple-logout(); } }
+                        }
+                    }
+                }
+
+                if root.music-subtab == 2 : Rectangle {
+                    background: root.bg-card;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: root.border-card;
+                    VerticalBox {
+                        padding: 10px;
+                        spacing: 8px;
+                        HorizontalBox {
+                            padding: 0px;
+                            spacing: 8px;
+                            Button { text: "📂 + Add Folder as Playlist"; primary: true; clicked => { root.add-local-music-folder(); } }
+                            lpl-in := LineEdit {
+                                text <=> root.new-local-playlist-name;
+                                placeholder-text: "New custom playlist name (e.g. Chill FLAC, Gym)...";
+                                accepted => { root.create-local-music-playlist(self.text); }
+                            }
+                            Button { text: "+ Create Playlist"; clicked => { root.create-local-music-playlist(lpl-in.text); } }
+                        }
+                        HorizontalBox {
+                            padding: 0px;
+                            spacing: 8px;
+                            Text { text: "Add local tracks to playlist:"; color: root.text-muted; font-size: 11px; vertical-alignment: center; }
+                            ComboBox {
+                                model: root.local-playlist-names;
+                                current-value <=> root.target-local-playlist;
+                                width: 220px;
+                            }
+                            Text { text: "Click any Folder or Playlist on the left to play directly in OmniMedia's native player."; color: root.text-muted; font-size: 11px; vertical-alignment: center; }
+                        }
+                    }
+                }
+
+
+                if root.music-subtab == 3 : Rectangle {
+                    background: root.bg-card;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: root.border-card;
+                    HorizontalBox {
+                        padding: 10px;
+                        spacing: 8px;
+                        Text {
+                            text: "📁 Downloads: " + root.music-download-dir;
+                            color: root.text-primary;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        Button { text: "📂 Open in Dolphin"; clicked => { root.open-music-download-folder(); } }
+                        Button { text: "Change Folder..."; clicked => { root.change-music-download-folder(); } }
+                        Button { text: "↻ Refresh"; primary: true; clicked => { root.refresh-downloaded-music(); } }
+                    }
+                }
+
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    m-search := LineEdit {
+                        text <=> root.music-search-query;
+                        placeholder-text: root.music-subtab == 0 ? "Search Spotify songs, artists, albums (press Enter)..." : (root.music-subtab == 1 ? "Search Apple Music catalog..." : (root.music-subtab == 3 ? "Filter downloaded songs..." : "Filter tracks in current local folder/playlist..."));
+                        edited(val) => {
+                            if root.music-subtab == 2 || root.music-subtab == 3 { root.filter-local-music(val); }
+                        }
+                        accepted => {
+                            if root.music-subtab == 0 { root.spotify-search(self.text); }
+                            else if root.music-subtab == 1 { root.apple-search(self.text); }
+                            else { root.filter-local-music(self.text); }
+                        }
+                    }
+                    Button {
+                        text: (root.music-subtab == 2 || root.music-subtab == 3) ? "Filter" : "Search";
+                        primary: true;
+                        clicked => {
+                            if root.music-subtab == 0 { root.spotify-search(m-search.text); }
+                            else if root.music-subtab == 1 { root.apple-search(m-search.text); }
+                            else { root.filter-local-music(m-search.text); }
+                        }
+                    }
+                }
+
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 12px;
+                    vertical-stretch: 1;
+
+                    if root.music-subtab != 3 : Rectangle {
+                        width: 270px;
+                        background: root.bg-sidebar;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: root.border-card;
+                        VerticalBox {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text {
+                                text: root.music-subtab == 2 ? "Folders & Local Playlists" : "Your Playlists";
+                                color: root.text-primary;
+                                font-size: 14px;
+                                font-weight: 700;
+                            }
+                            ListView {
+                                for pl in root.music-playlists : Rectangle {
+                                    height: 52px;
+                                    background: root.bg-card;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: root.border-card;
+                                    HorizontalBox {
+                                        padding: 8px;
+                                        spacing: 6px;
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.open-music-playlist(pl.id, pl.name, pl.kind); }
+                                            }
+                                            VerticalBox {
+                                                padding: 0px;
+                                                spacing: 2px;
+                                                alignment: center;
+                                                Text {
+                                                    text: (pl.kind == "folder" ? "📁 " : (pl.kind == "local_playlist" ? "🎵 " : "")) + pl.name;
+                                                    color: root.text-primary;
+                                                    font-size: 12px;
+                                                    font-weight: 700;
+                                                    overflow: elide;
+                                                }
+                                                Text { text: pl.track_count; color: root.text-muted; font-size: 10px; }
+                                            }
+                                        }
+                                        if pl.kind == "folder" || pl.kind == "local_playlist" : Button {
+                                            text: "✕";
+                                            width: 30px;
+                                            clicked => { root.remove-local-music-item(pl.id, pl.kind); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        background: root.bg-sidebar;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: root.border-card;
+                        VerticalBox {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text {
+                                text: root.music-active-view + " (" + root.music-tracks.length + " tracks)";
+                                color: root.text-primary;
+                                font-size: 14px;
+                                font-weight: 700;
+                            }
+                            ListView {
+                                for tr in root.music-tracks : Rectangle {
+                                    height: 60px;
+                                    background: root.bg-card;
+                                    border-radius: 8px;
+                                    border-width: tr.id == root.active-music-track-id ? 2px : 1px;
+                                    border-color: tr.id == root.active-music-track-id ? root.accent-color : root.border-card;
+                                    HorizontalBox {
+                                        padding: 10px;
+                                        spacing: 10px;
+                                        VerticalBox {
+                                            padding: 0px;
+                                            spacing: 2px;
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+                                            Text { text: tr.title; color: tr.id == root.active-music-track-id ? root.accent-color : root.text-primary; font-size: 13px; font-weight: 700; overflow: elide; }
+                                            Text { text: tr.artist + " • " + tr.album + " • " + tr.duration_str; color: root.text-muted; font-size: 11px; overflow: elide; }
+                                        }
+                                        Rectangle {
+                                            background: root.border-card;
+                                            border-radius: 4px;
+                                            height: 22px;
+                                            width: 112px;
+                                            Text { text: tr.quality_badge; color: root.accent-color; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                        }
+                                        if (tr.provider == "Spotify" || tr.provider == "Apple Music") && tr.is_downloaded : Rectangle {
+                                            background: root.border-card;
+                                            border-radius: 6px;
+                                            height: 28px;
+                                            width: 104px;
+                                            Text {
+                                                text: "✓ Downloaded";
+                                                color: #4ade80;
+                                                font-size: 11px;
+                                                font-weight: 700;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        if (tr.provider == "Spotify" || tr.provider == "Apple Music") && !tr.is_downloaded : Button {
+                                            text: "⬇ Save";
+                                            width: 78px;
+                                            clicked => { root.download-music-track(tr.id); }
+                                        }
+                                        if tr.provider == "Local" || tr.provider == "Downloaded" : Button {
+                                            text: "+ List";
+                                            clicked => { root.add-track-to-local-playlist(tr.uri_or_path, root.target-local-playlist); }
+                                        }
+                                        if tr.provider == "Downloaded" : Button {
+                                            text: "🗑";
+                                            width: 36px;
+                                            clicked => { root.delete-downloaded-track(tr.uri_or_path); }
+                                        }
+                                        Button {
+                                            text: (tr.id == root.active-music-track-id && root.is-playing) ? "⏸ Pause" : "▶ Play";
+                                            primary: true;
+                                            width: 86px;
+                                            clicked => {
+                                                if tr.id == root.active-music-track-id {
+                                                    root.toggle-pause();
+                                                } else {
+                                                    root.play-music-track(tr.id, tr.provider);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 66px;
+                    background: root.bg-card;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: root.border-card;
+                    HorizontalBox {
+                        padding: 10px;
+                        spacing: 10px;
+                        VerticalBox {
+                            padding: 0px;
+                            spacing: 2px;
+                            width: 240px;
+                            alignment: center;
+                            Text { text: root.current-media-title; color: root.text-primary; font-size: 12px; font-weight: 700; overflow: elide; }
+                            Text {
+                                text: root.audio-codec-badge != "" ? (root.audio-codec-badge + " • " + root.time-display) : root.time-display;
+                                color: root.accent-color;
+                                font-size: 10px;
+                                font-weight: 600;
+                                overflow: elide;
+                            }
+                        }
+                        Button { text: "⏮"; width: 34px; clicked => { root.music-prev-track(); } }
+                        Button { text: root.is-playing ? "⏸ Pause" : "▶ Play"; primary: true; width: 88px; clicked => { root.toggle-pause(); } }
+                        Button { text: "⏭"; width: 34px; clicked => { root.music-next-track(); } }
+                        Slider {
+                            horizontal-stretch: 1;
+                            minimum: 0;
+                            maximum: root.playback-duration > 0 ? root.playback-duration : 100;
+                            value <=> root.playback-pos;
+                            released(val) => { root.seek-media(val); }
+                        }
+                        Button { text: root.is-muted ? "🔇" : "🔊"; width: 36px; clicked => { root.toggle-mute(); } }
+                        Slider { width: 90px; minimum: 0; maximum: 130; value <=> root.volume; changed(val) => { root.set-volume(val); } }
+                        Button { text: "Player ↗"; clicked => { root.active-tab = 2; } }
+                    }
+                }
+            }
+
+            // =========================================================
+            // TAB 4: SETTINGS, STREAM QUALITY LIMITER & OPTIONAL PROXY
+            // =========================================================
+            if root.active-tab == 4 : ScrollView {
+                vertical-stretch: 1;
+                VerticalBox {
+                    spacing: 14px;
+                    padding: 4px;
+                    alignment: start;
+
+                    Text { text: "⚙ Settings, Performance & Network"; color: root.text-primary; font-size: 20px; font-weight: 800; }
+
+                    Rectangle {
+                        background: root.bg-card;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: root.border-card;
+                        VerticalBox {
+                            padding: 16px;
+                            spacing: 10px;
+                            Text { text: "🎨 Appearance & Desktop Integration"; color: root.text-primary; font-size: 15px; font-weight: 700; }
+                            Text { text: "Color Theme (zero extra RAM, saved automatically):"; color: root.text-muted; font-size: 12px; }
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: 8px;
+                                Button { text: "Midnight Blue"; primary: root.current-theme == "Midnight Blue"; clicked => { root.apply-theme("Midnight Blue"); } }
+                                Button { text: "Sakura Pink"; primary: root.current-theme == "Sakura Pink"; clicked => { root.apply-theme("Sakura Pink"); } }
+                                Button { text: "Emerald Dark"; primary: root.current-theme == "Emerald Dark"; clicked => { root.apply-theme("Emerald Dark"); } }
+                                Button { text: "Amber OLED"; primary: root.current-theme == "Amber OLED"; clicked => { root.apply-theme("Amber OLED"); } }
+                                Button { text: "Nordic Light"; primary: root.current-theme == "Nordic Light"; clicked => { root.apply-theme("Nordic Light"); } }
+                            }
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: 8px;
+                                Button { text: "📌 Register in Dolphin 'Open With…' & App Menu"; primary: true; clicked => { root.install-desktop-entry(); } }
+                                Button { text: "Default Video Player"; clicked => { root.set-default-media-handler("video"); } }
+                                Button { text: "Default Audio Player"; clicked => { root.set-default-media-handler("audio"); } }
+                                Button { text: "Default Image Viewer"; clicked => { root.set-default-media-handler("image"); } }
+                            }
+                            Text {
+                                text: "Registers all video/audio/image MIME types + embedded icon so you can pick OmniMedia directly from Dolphin or set it as your default player.";
+                                color: root.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        background: root.bg-card;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: root.border-card;
+                        VerticalBox {
+                            padding: 16px;
+                            spacing: 10px;
+                            Text { text: "📺 Stream Quality Cap & Low-End Device Scaling"; color: root.text-primary; font-size: 15px; font-weight: 700; }
+                            Text {
+                                text: "Downscales high-resolution streams (e.g. 4K) directly on the GPU to your chosen resolution and reduces demuxer RAM cache — lets weaker GPUs play 4K streams smoothly.";
+                                color: root.text-muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: 8px;
+                                Button { text: "Native (4K / 8K)"; primary: root.max-video-height == 0; clicked => { root.set-max-video-height(0); } }
+                                Button { text: "Max 1440p"; primary: root.max-video-height == 1440; clicked => { root.set-max-video-height(1440); } }
+                                Button { text: "Max 1080p"; primary: root.max-video-height == 1080; clicked => { root.set-max-video-height(1080); } }
+                                Button { text: "Max 720p (Low-End)"; primary: root.max-video-height == 720; clicked => { root.set-max-video-height(720); } }
+                                Button { text: "Max 480p (Ultra-Light)"; primary: root.max-video-height == 480; clicked => { root.set-max-video-height(480); } }
+                            }
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: 10px;
+                                Text { text: "Manga Disk Page Cache: " + root.cache-size-text; color: root.accent-color; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                                Button { text: "🗑 Clear Page Cache"; clicked => { root.clear-page-cache(); } }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        background: root.bg-card;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: root.border-card;
+                        VerticalBox {
+                            padding: 16px;
+                            spacing: 10px;
+                            Text { text: "🛡 Optional Proxy Layer (Default: OFF)"; color: root.text-primary; font-size: 15px; font-weight: 700; }
+                            Text {
+                                text: "Manually route search, Stremio addons, video streams (HTTP/HTTPS), and Suwayomi (SOCKS5) through your own proxy. Localhost (127.0.0.1) is always bypassed.";
+                                color: root.text-muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: 8px;
+                                Button {
+                                    text: root.proxy-enabled ? "Proxy: ON ✓" : "Proxy: OFF (Direct)";
+                                    primary: root.proxy-enabled;
+                                    width: 175px;
+                                    clicked => {
+                                        root.proxy-enabled = !root.proxy-enabled;
+                                        root.save-proxy-settings(root.proxy-enabled, proxy-edit.text);
+                                    }
+                                }
+                                proxy-edit := LineEdit {
+                                    text <=> root.proxy-url;
+                                    placeholder-text: "e.g. http://127.0.0.1:8080  or  socks5h://127.0.0.1:1080";
+                                }
+                                Button {
+                                    text: "Save & Apply";
+                                    primary: true;
+                                    clicked => { root.save-proxy-settings(root.proxy-enabled, proxy-edit.text); }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        background: root.bg-card;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: root.border-card;
+                        VerticalBox {
+                            padding: 16px;
+                            spacing: 10px;
+                            Text { text: "🧩 Built-in Manga APK Runtime (Headless Suwayomi-Server)"; color: root.text-primary; font-size: 15px; font-weight: 700; }
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: 8px;
+                                suw-edit := LineEdit { text <=> root.suwayomi-url; placeholder-text: "http://127.0.0.1:4567"; }
+                                Button { text: "Save Runtime URL"; primary: true; clicked => { root.save-suwayomi-url(suw-edit.text); } }
+                            }
+                        }
+                    }
+                    // CARD 5: Full App Configuration Backup & Restore (.ombackup — Mihon/Tachimanga Style)
+                    Rectangle {
+                        background: root.bg-card;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: root.border-card;
+                        VerticalBox {
+                            padding: 16px;
+                            spacing: 10px;
+                            Text { text: "💾 Full App Configuration Backup (.ombackup)"; color: root.text-primary; font-size: 15px; font-weight: 700; }
+                            Text {
+                                text: "Export or restore everything in one compressed file: theme, quality cap, proxy, Stremio addons, watch history, manga repos & installed extensions, reading progress, custom lists, and Spotify/Apple Music sessions.";
+                                color: root.text-muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: 10px;
+                                Button { text: "💾 Export Full Backup (.ombackup)..."; primary: true; clicked => { root.export-full-backup(); } }
+                                Button { text: "📂 Restore Full Backup (.ombackup)..."; clicked => { root.import-full-backup(); } }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Status bar (hidden in fullscreen!)
+            if !root.is-fullscreen : Rectangle {
+                height: 28px;
+                background: root.bg-sidebar;
+                border-radius: 4px;
+                Text {
+                    text: "Status: " + root.status-message;
+                    color: root.text-muted;
+                    font-size: 12px;
+                    x: 10px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+    }
+}
